@@ -115,6 +115,7 @@ interface AgentsViewProps {
 const PROVIDERS: AgentProvider[] = [
   "cursor",
   "codex",
+  "antigravity",
   "gemini",
   "codebuddy",
   "claude",
@@ -217,6 +218,7 @@ export function AgentsView({
   const [testingSsh, setTestingSsh] = useState(false);
   const [sshTestResult, setSshTestResult] = useState<SshTestResult | null>(null);
   const [togglingAutoUpdate, setTogglingAutoUpdate] = useState(false);
+  const [togglingAutoResume, setTogglingAutoResume] = useState(false);
   const [remoteUpdatingIds, setRemoteUpdatingIds] = useState<Record<string, boolean>>({});
   const [remoteUpdateFeedback, setRemoteUpdateFeedback] = useState<
     Record<string, RemoteUpdateResult>
@@ -256,6 +258,15 @@ export function AgentsView({
       await adeApi.setAutoUpdateRuntimes(enabled);
     } finally {
       setTogglingAutoUpdate(false);
+    }
+  };
+
+  const handleToggleAutoResume = async (enabled: boolean) => {
+    setTogglingAutoResume(true);
+    try {
+      await adeApi.setAutoResumeOnQuota(enabled);
+    } finally {
+      setTogglingAutoResume(false);
     }
   };
 
@@ -749,6 +760,20 @@ export function AgentsView({
                   className="h-3.5 w-3.5 accent-sky-500"
                 />
                 <span>启动时自动检查并更新</span>
+              </label>
+
+              <label
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-1 text-[11px] text-zinc-300 select-none hover:border-zinc-700"
+                title="当 Agent 因 5 小时滚动窗口或速率限制中断时，自动解析重置时间并在冷却结束后续接会话继续执行（最多 3 次，超过 6 小时周上限跳过等待）"
+              >
+                <input
+                  type="checkbox"
+                  checked={ade.autoResumeOnQuota}
+                  disabled={togglingAutoResume}
+                  onChange={(e) => void handleToggleAutoResume(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-amber-500"
+                />
+                <span>额度耗尽自动等待续跑</span>
               </label>
 
               <button

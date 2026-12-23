@@ -2,6 +2,7 @@ import { memo } from "react";
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import {
+  Clock,
   Loader2,
   MessageSquare,
   Play,
@@ -9,7 +10,11 @@ import {
   Square,
 } from "lucide-react";
 import type { AgentProfile, AgentRun, Issue } from "../../types";
-import { formatRelativeTime, labelChipStyle } from "./config";
+import {
+  formatCountdownMs,
+  formatRelativeTime,
+  labelChipStyle,
+} from "./config";
 import { AgentAvatar, HumanAvatar, PriorityIcon } from "./Glyphs";
 
 export interface CardDisplayPrefs {
@@ -35,6 +40,7 @@ interface BoardCardContentProps {
   runCount: number;
   selected?: boolean;
   displayPrefs: CardDisplayPrefs;
+  nowTick?: number;
   onSelect?: () => void;
   onDispatch?: () => void;
   onCancelRun?: (runId: string) => void;
@@ -47,6 +53,7 @@ export const BoardCardContent = memo(function BoardCardContent({
   runCount,
   selected = false,
   displayPrefs,
+  nowTick,
   onSelect,
   onDispatch,
   onCancelRun,
@@ -60,7 +67,8 @@ export const BoardCardContent = memo(function BoardCardContent({
     : undefined;
 
   const workingAgent = activeRun ? agentMap.get(activeRun.agentId) : undefined;
-  const isWorking = Boolean(activeRun);
+  const isWaitingQuota = activeRun?.status === "waiting_quota";
+  const isWorking = Boolean(activeRun) && !isWaitingQuota;
 
   return (
     <div
@@ -69,9 +77,11 @@ export const BoardCardContent = memo(function BoardCardContent({
       className={`group relative cursor-pointer rounded-xl border p-3 transition select-none ${
         selected
           ? "border-sky-500/60 bg-zinc-900 shadow-[0_0_0_1px_rgba(56,189,248,0.25)]"
-          : isWorking
-            ? "border-sky-500/40 bg-zinc-900/95 hover:border-sky-400/60"
-            : "border-zinc-800/90 bg-zinc-900/75 hover:border-zinc-700 hover:bg-zinc-900"
+          : isWaitingQuota
+            ? "border-amber-500/45 bg-zinc-900/95 hover:border-amber-400/70"
+            : isWorking
+              ? "border-sky-500/40 bg-zinc-900/95 hover:border-sky-400/60"
+              : "border-zinc-800/90 bg-zinc-900/75 hover:border-zinc-700 hover:bg-zinc-900"
       }`}
     >
       {/* Row 1: Priority + Identifier (left), Live Working / Quick Action (right) */}
@@ -84,7 +94,31 @@ export const BoardCardContent = memo(function BoardCardContent({
         </div>
 
         <div className="flex items-center gap-1">
-          {isWorking && activeRun ? (
+          {isWaitingQuota && activeRun ? (
+            <button
+              type="button"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onCancelRun?.(activeRun.runId);
+              }}
+              title={
+                activeRun.quotaWait
+                  ? `额度冷却中：${activeRun.quotaWait.reason}（点击取消等待）`
+                  : "额度冷却中（点击取消等待）"
+              }
+              className="flex items-center gap-1 rounded-md bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300 ring-1 ring-amber-500/40 transition hover:bg-rose-500/20 hover:text-rose-300 hover:ring-rose-500/40"
+            >
+              <Clock className="h-2.5 w-2.5 shrink-0 group-hover:hidden" />
+              <Square className="hidden h-2.5 w-2.5 fill-current group-hover:block" />
+              <span className="max-w-[104px] truncate font-mono text-[9.5px] group-hover:hidden">
+                {activeRun.quotaWait
+                  ? `额度冷却 ${formatCountdownMs(activeRun.quotaWait.resumeAtMs, nowTick ?? Date.now())}`
+                  : "额度冷却"}
+              </span>
+              <span className="hidden group-hover:inline">取消</span>
+            </button>
+          ) : isWorking && activeRun ? (
             <button
               type="button"
               onPointerDown={(e) => e.stopPropagation()}

@@ -12,6 +12,7 @@ import {
 import {
   Archive,
   ArchiveRestore,
+  Clock,
   Columns3,
   LayoutList,
   Loader2,
@@ -38,6 +39,7 @@ import {
   PRIORITY_META,
   PRIORITY_ORDER,
   STATUS_META,
+  formatCountdownMs,
   formatRelativeTime,
   labelChipStyle,
 } from "./config";
@@ -71,6 +73,7 @@ interface BoardViewProps {
     freshSession?: boolean,
   ) => Promise<void>;
   onCancelRun: (runId: string) => Promise<void>;
+  onResumeWaitingRunNow: (runId: string) => Promise<void>;
 }
 
 export function BoardView({
@@ -85,6 +88,7 @@ export function BoardView({
   onAddComment,
   onDispatchAgent,
   onCancelRun,
+  onResumeWaitingRunNow,
 }: BoardViewProps) {
   const [viewMode, setViewMode] = useState<ViewMode>("board");
   const [showArchived, setShowArchived] = useState(false);
@@ -150,12 +154,36 @@ export function BoardView({
   const activeRunsByIssue = useMemo(() => {
     const map = new Map<string, AgentRun>();
     for (const run of ade.runs) {
-      if (run.status === "running") {
+      if (run.status === "running" || run.status === "waiting_quota") {
         map.set(run.issueId, run);
       }
     }
     return map;
   }, [ade.runs]);
+
+  const waitingRunsMeta = useMemo(() => {
+    let hasWaiting = false;
+    let soonestMs = Number.POSITIVE_INFINITY;
+    for (const run of activeRunsByIssue.values()) {
+      if (run.status === "waiting_quota" && run.quotaWait) {
+        hasWaiting = true;
+        if (run.quotaWait.resumeAtMs < soonestMs) {
+          soonestMs = run.quotaWait.resumeAtMs;
+        }
+      }
+    }
+    return { hasWaiting, soonestMs };
+  }, [activeRunsByIssue]);
+
+  const [boardNowTick, setBoardNowTick] = useState(() => Date.now());
+  useEffect(() => {
+    if (!waitingRunsMeta.hasWaiting) return;
+    const isSoon = waitingRunsMeta.soonestMs - Date.now() < 120_000;
+    const intervalMs = isSoon ? 1000 : 10_000;
+    setBoardNowTick(Date.now());
+    const t = window.setInterval(() => setBoardNowTick(Date.now()), intervalMs);
+    return () => window.clearInterval(t);
+  }, [waitingRunsMeta.hasWaiting, waitingRunsMeta.soonestMs]);
 
   const runCountByIssue = useMemo(() => {
     const map = new Map<string, number>();
@@ -769,6 +797,7 @@ export function BoardView({
                     selectedIssueId={selectedIssueId}
                     displayPrefs={displayPrefs}
                     autoDispatchOnMove={autoDispatchOnMove}
+                    nowTick={boardNowTick}
                     onSelectIssue={(id) => onSelectIssue(id)}
                     onCreateInColumn={(c) =>
                       setCreateDefaults({
@@ -800,6 +829,7 @@ export function BoardView({
                     runCount={runCountByIssue.get(draggingIssue.id) ?? 0}
                     selected={false}
                     displayPrefs={displayPrefs}
+                    nowTick={boardNowTick}
                   />
                 </div>
               ) : null}
@@ -879,12 +909,20 @@ export function BoardView({
                             </div>
 
                             <div className="flex shrink-0 items-center gap-3">
-                              {activeRun && (
-                                <span className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
-                                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
-                                  运行中
-                                </span>
-                              )}
+                              {activeRun &&
+                                (activeRun.status === "waiting_quota" ? (
+                                  <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300 ring-1 ring-amber-500/30">
+                                    <Clock className="h-2.5 w-2.5" />
+                                    {activeRun.quotaWait
+                                      ? `冷却 ${formatCountdownMs(activeRun.quotaWait.resumeAtMs, boardNowTick)}`
+                                      : "额度冷却"}
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
+                                    <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                    运行中
+                                  </span>
+                                ))}
                               {agent ? (
                                 <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-300">
                                   <AgentAvatar
@@ -938,6 +976,7 @@ export function BoardView({
           onAddComment={onAddComment}
           onDispatchAgent={onDispatchAgent}
           onCancelRun={onCancelRun}
+          onResumeWaitingRunNow={onResumeWaitingRunNow}
         />
       )}
 

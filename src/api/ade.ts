@@ -74,6 +74,14 @@ function defaultMockStore(): MockStore {
           versionHint: "官方 CLI (预览)",
         },
         {
+          provider: "antigravity",
+          displayName: "Antigravity",
+          commandName: "agy",
+          available: true,
+          resolvedPath: "C:\\Users\\developer\\AppData\\Local\\agy\\bin\\agy.exe",
+          versionHint: "本地已就绪 (预览)",
+        },
+        {
           provider: "gemini",
           displayName: "Gemini CLI",
           commandName: "gemini",
@@ -286,6 +294,7 @@ function defaultMockStore(): MockStore {
         in_review: "agent-reviewer",
       },
       autoUpdateRuntimes: true,
+      autoResumeOnQuota: true,
       runtimeUpdates: [],
       sessions: [],
     },
@@ -300,6 +309,9 @@ function loadMockStore(): MockStore {
       if (parsed?.snapshot?.issues && parsed?.snapshot?.agents) {
         if (typeof parsed.snapshot.autoUpdateRuntimes !== "boolean") {
           parsed.snapshot.autoUpdateRuntimes = true;
+        }
+        if (typeof parsed.snapshot.autoResumeOnQuota !== "boolean") {
+          parsed.snapshot.autoResumeOnQuota = true;
         }
         if (!Array.isArray(parsed.snapshot.runtimeUpdates)) {
           parsed.snapshot.runtimeUpdates = [];
@@ -359,7 +371,9 @@ function mockDispatch(req: DispatchAgentRequest): AgentRun {
   if (!issue) throw new Error("未找到 Issue");
 
   const active = store.snapshot.runs.find(
-    (r) => r.issueId === issue.id && r.status === "running",
+    (r) =>
+      r.issueId === issue.id &&
+      (r.status === "running" || r.status === "waiting_quota"),
   );
   if (active) throw new Error("该 Issue 当前已有正在运行的 Agent 任务");
 
@@ -578,6 +592,22 @@ function mockProviderModels(provider: AgentProvider): ProviderModelsResponse {
             supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
             defaultReasoningEffort: "low",
           },
+        ],
+      };
+    case "antigravity":
+      return {
+        provider,
+        currentModelId: "gemini-4-neon-high",
+        source: "acp",
+        acpSupported: true,
+        note: "预览模式：桌面端将实时通过 agy acp / agy models 读取模型列表",
+        models: [
+          { id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)", description: "旗舰推理与复杂架构", isDefault: true },
+          { id: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)", description: "均衡旗舰推理", isDefault: false },
+          { id: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (Extra High)", description: "深度推理与高难排查", isDefault: false },
+          { id: "gemini-4-carbon-high", name: "Gemini 4 Carbon (High)", description: "前沿高速推理模型", isDefault: false },
+          { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", description: "低延迟快速迭代（全计划可用）", isDefault: false },
+          { id: "orchestrator-default", name: "Orchestrator", description: "规划与执行协同模型", isDefault: false },
         ],
       };
     case "gemini":
@@ -1038,8 +1068,12 @@ export const adeApi = {
       }
       const store = loadMockStore();
       const run = store.snapshot.runs.find((r) => r.runId === runId);
-      if (run && run.status === "running") {
+      if (
+        run &&
+        (run.status === "running" || run.status === "waiting_quota")
+      ) {
         run.status = "cancelled";
+        run.quotaWait = null;
         run.endedAtMs = Date.now();
         saveMockStore(store);
         emitMockAde({
@@ -1250,6 +1284,39 @@ export const adeApi = {
       return enabled;
     }
     return invoke<boolean>("ade_set_auto_update_runtimes", { enabled });
+  },
+
+  async setAutoResumeOnQuota(enabled: boolean): Promise<boolean> {
+    if (!isTauriRuntime()) {
+      const store = loadMockStore();
+      store.snapshot.autoResumeOnQuota = enabled;
+      saveMockStore(store);
+      emitMockAde({
+        type: "snapshotUpdated",
+        snapshot: structuredClone(store.snapshot),
+      });
+      return enabled;
+    }
+    return invoke<boolean>("ade_set_auto_resume_on_quota", { enabled });
+  },
+
+  async resumeWaitingRunNow(runId: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      const store = loadMockStore();
+      const run = store.snapshot.runs.find((r) => r.runId === runId);
+      if (run && run.status === "waiting_quota") {
+        run.status = "running";
+        run.quotaWait = null;
+        saveMockStore(store);
+        emitMockAde({ type: "runResumed", runId });
+        emitMockAde({
+          type: "snapshotUpdated",
+          snapshot: structuredClone(store.snapshot),
+        });
+      }
+      return;
+    }
+    return invoke<void>("ade_resume_waiting_run_now", { runId });
   },
 
   async updateRemoteRuntime(

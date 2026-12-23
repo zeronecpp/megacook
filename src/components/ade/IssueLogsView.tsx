@@ -4,6 +4,7 @@ import {
   ArrowDown,
   Check,
   CheckCircle2,
+  Clock,
   Cloud,
   Copy,
   Loader2,
@@ -163,6 +164,8 @@ export function IssueLogsView({
               <span className="font-mono text-[10px] opacity-65">#{runNum}</span>
               {run.status === "running" ? (
                 <Loader2 className="h-3 w-3 animate-spin text-sky-400" />
+              ) : run.status === "waiting_quota" ? (
+                <Clock className="h-3 w-3 text-amber-400" />
               ) : run.status === "succeeded" ? (
                 <CheckCircle2 className="h-3 w-3 text-emerald-400" />
               ) : run.status === "failed" ? (
@@ -186,7 +189,9 @@ export function IssueLogsView({
               <span className="font-mono text-[10px] opacity-70">
                 {formatDurationMs(
                   run.startedAtMs,
-                  run.status === "running" ? nowTick : run.endedAtMs,
+                  run.status === "running" || run.status === "waiting_quota"
+                    ? nowTick
+                    : run.endedAtMs,
                 )}
               </span>
               {errCount > 0 && (

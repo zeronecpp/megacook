@@ -39,6 +39,7 @@ interface BoardColumnProps {
   selectedIssueId: string | null;
   displayPrefs: CardDisplayPrefs;
   autoDispatchOnMove: boolean;
+  nowTick?: number;
   onSelectIssue: (issueId: string) => void;
   onCreateInColumn: (column: BoardColumnSpec) => void;
   onArchiveColumn?: (status: IssueStatus) => void;
@@ -56,6 +57,7 @@ export const BoardColumn = memo(function BoardColumn({
   selectedIssueId,
   displayPrefs,
   autoDispatchOnMove,
+  nowTick,
   onSelectIssue,
   onCreateInColumn,
   onArchiveColumn,
@@ -172,6 +174,7 @@ export const BoardColumn = memo(function BoardColumn({
                 runCount={runCountByIssue.get(issue.id) ?? 0}
                 selected={selectedIssueId === issue.id}
                 displayPrefs={displayPrefs}
+                nowTick={nowTick}
                 onSelect={() => onSelectIssue(issue.id)}
                 onDispatch={() => onDispatchIssue(issue)}
                 onCancelRun={onCancelRun}

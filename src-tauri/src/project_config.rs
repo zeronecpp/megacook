@@ -182,7 +182,7 @@ impl Default for GuardrailConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeOverridesConfig {
-    /// Extra/preferred CLI binary names per provider key ("cursor", "codex", "claude", "gemini", "codebuddy", "opencode")
+    /// Extra/preferred CLI binary names per provider key ("cursor", "codex", "antigravity", "claude", "gemini", "codebuddy", "opencode")
     #[serde(default)]
     pub cli_candidates: HashMap<String, Vec<String>>,
     /// Scoped npm registry overrides, e.g. { "@my-org/": "https://registry.example.com/" }

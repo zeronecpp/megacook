@@ -128,6 +128,22 @@ pub fn resolve_acp_launch_spec(
                 ),
             })
         }
+        AgentProvider::Antigravity => {
+            let exe = resolved_exe?;
+            let (program, args) = wrap_windows_executable(&exe, vec!["acp".into()]);
+            Some(AcpLaunchSpec {
+                program,
+                args,
+                preview: format!(
+                    "agy acp{}",
+                    if agent.model.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [model={}]", agent.model)
+                    }
+                ),
+            })
+        }
         AgentProvider::Gemini => {
             let exe = resolved_exe?;
             let (program, args) = wrap_windows_executable(&exe, vec!["--experimental-acp".into()]);

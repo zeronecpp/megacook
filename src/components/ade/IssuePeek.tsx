@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Cloud,
   Expand,
   FileCode2,
@@ -90,6 +91,7 @@ function providerSupportsSessionResume(provider: AgentProvider): boolean {
     provider === "claude" ||
     provider === "codebuddy" ||
     provider === "codex" ||
+    provider === "antigravity" ||
     provider === "gemini"
   );
 }
@@ -145,6 +147,7 @@ interface IssuePeekProps {
     freshSession?: boolean,
   ) => Promise<void>;
   onCancelRun: (runId: string) => Promise<void>;
+  onResumeWaitingRunNow: (runId: string) => Promise<void>;
 }
 
 export function IssuePeek({
@@ -160,6 +163,7 @@ export function IssuePeek({
   onAddComment,
   onDispatchAgent,
   onCancelRun,
+  onResumeWaitingRunNow,
 }: IssuePeekProps) {
   const [titleDraft, setTitleDraft] = useState(issue.title);
   const [descDraft, setDescDraft] = useState(issue.description);
@@ -190,7 +194,10 @@ export function IssuePeek({
     [runs, issue.id],
   );
   const activeRun = useMemo(
-    () => issueRuns.find((r) => r.status === "running") ?? null,
+    () =>
+      issueRuns.find(
+        (r) => r.status === "running" || r.status === "waiting_quota",
+      ) ?? null,
     [issueRuns],
   );
 
@@ -454,6 +461,7 @@ export function IssuePeek({
 
   const canLiveSteer = Boolean(
     activeRun &&
+      activeRun.status === "running" &&
       isLiveSessionRun(activeRun.transport) &&
       activeRun.phase !== "supervisor",
   );
@@ -565,6 +573,30 @@ export function IssuePeek({
       : "inline-flex items-center gap-1 rounded-lg bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 ring-1 ring-zinc-800 transition hover:bg-zinc-800";
 
     if (activeRun) {
+      if (activeRun.status === "waiting_quota") {
+        return (
+          <>
+            <button
+              type="button"
+              onClick={() => void onResumeWaitingRunNow(activeRun.runId)}
+              title="跳过剩余冷却时间，立即唤醒并续跑"
+              className={`${primarySize} bg-amber-500/20 text-amber-200 ring-1 ring-amber-500/45 hover:bg-amber-500/30`}
+            >
+              <Clock className={compact ? "h-3 w-3" : "h-3.5 w-3.5"} />
+              {compact ? "立即重试" : "立即重试"}
+            </button>
+            <button
+              type="button"
+              onClick={() => void onCancelRun(activeRun.runId)}
+              title="取消额度等待"
+              className={secondarySize}
+            >
+              <Square className="h-2.5 w-2.5 fill-current" />
+              {compact ? "取消" : "取消等待"}
+            </button>
+          </>
+        );
+      }
       return (
         <button
           type="button"
@@ -1299,6 +1331,8 @@ export function IssuePeek({
               onRetryRun={(agentId, fresh) =>
                 void onDispatchAgent(issue.id, agentId, null, fresh)
               }
+              onResumeWaitingRunNow={onResumeWaitingRunNow}
+              onCancelRun={onCancelRun}
               onOpenFileDiff={handleOpenFileDiff}
               onInspectRunLogs={handleInspectRunLogs}
             />

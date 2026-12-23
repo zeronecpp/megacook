@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Cloud,
   Copy,
   FileCode2,
@@ -22,7 +23,12 @@ import {
   Zap,
 } from "lucide-react";
 import type { AgentProfile, AgentRun, Issue, IssueComment } from "../../types";
-import { formatDurationMs, formatRelativeTime } from "./config";
+import {
+  formatClockTime,
+  formatCountdownMs,
+  formatDurationMs,
+  formatRelativeTime,
+} from "./config";
 import { AgentAvatar, HumanAvatar } from "./Glyphs";
 import {
   filterRunLogs,
@@ -51,6 +57,8 @@ interface IssueThreadProps {
   nowTick: number;
   hasActiveRun: boolean;
   onRetryRun: (agentId: string, freshSession: boolean) => void;
+  onResumeWaitingRunNow?: (runId: string) => Promise<void>;
+  onCancelRun?: (runId: string) => Promise<void>;
   onOpenFileDiff: (filePath: string) => void;
   onInspectRunLogs: (runId: string) => void;
 }
@@ -83,6 +91,8 @@ export function IssueThread({
   nowTick,
   hasActiveRun,
   onRetryRun,
+  onResumeWaitingRunNow,
+  onCancelRun,
   onOpenFileDiff,
   onInspectRunLogs,
 }: IssueThreadProps) {
@@ -166,7 +176,9 @@ export function IssueThread({
 
   // Track latest streaming log length for smart auto-scroll
   const activeRunLogLen = useMemo(() => {
-    const running = issueRuns.find((r) => r.status === "running");
+    const running = issueRuns.find(
+      (r) => r.status === "running" || r.status === "waiting_quota",
+    );
     return running ? running.logs.length : 0;
   }, [issueRuns]);
 
@@ -356,11 +368,13 @@ export function IssueThread({
               <div
                 key={item.key}
                 className={`overflow-hidden rounded-2xl border transition ${
-                  run.status === "running"
-                    ? "border-sky-500/45 bg-sky-500/[0.04] shadow-[0_0_24px_-12px_rgba(56,189,248,0.45)]"
-                    : run.status === "failed"
-                      ? "border-rose-500/35 bg-rose-500/[0.03]"
-                      : "border-zinc-800/90 bg-zinc-900/45"
+                  run.status === "waiting_quota"
+                    ? "border-amber-500/45 bg-amber-500/[0.04] shadow-[0_0_24px_-12px_rgba(245,158,11,0.35)]"
+                    : run.status === "running"
+                      ? "border-sky-500/45 bg-sky-500/[0.04] shadow-[0_0_24px_-12px_rgba(56,189,248,0.45)]"
+                      : run.status === "failed"
+                        ? "border-rose-500/35 bg-rose-500/[0.03]"
+                        : "border-zinc-800/90 bg-zinc-900/45"
                 }`}
               >
                 {/* Turn Card Header */}
@@ -436,7 +450,10 @@ export function IssueThread({
                     <span className="font-mono text-[10px] text-zinc-500">
                       {formatDurationMs(
                         run.startedAtMs,
-                        run.status === "running" ? nowTick : run.endedAtMs,
+                        run.status === "running" ||
+                          run.status === "waiting_quota"
+                          ? nowTick
+                          : run.endedAtMs,
                       )}
                     </span>
                     <TurnStatusBadge status={run.status} />
@@ -464,6 +481,65 @@ export function IssueThread({
                     </button>
                   </div>
                 </div>
+
+                {/* Quota-Reset Auto-Resume Cooldown Banner */}
+                {run.status === "waiting_quota" && run.quotaWait && (
+                  <div className="border-b border-amber-500/25 bg-amber-500/[0.08] px-3.5 py-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2 text-[11px] font-semibold text-amber-200">
+                        <Clock className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                        <span>
+                          额度冷却中 · 预计{" "}
+                          <span className="font-mono">
+                            {formatClockTime(run.quotaWait.resumeAtMs)}
+                          </span>{" "}
+                          自动续跑（剩余{" "}
+                          <span className="font-mono text-amber-300">
+                            {formatCountdownMs(
+                              run.quotaWait.resumeAtMs,
+                              nowTick,
+                            )}
+                          </span>
+                          ）
+                        </span>
+                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9.5px] text-amber-300 ring-1 ring-amber-500/30">
+                          第 {run.quotaWait.attempt}/
+                          {run.quotaWait.maxAttempts} 次
+                        </span>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        {onResumeWaitingRunNow && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void onResumeWaitingRunNow(run.runId)
+                            }
+                            className="inline-flex items-center gap-1 rounded-md bg-amber-500/20 px-2 py-1 text-[10.5px] font-medium text-amber-100 ring-1 ring-amber-500/45 transition hover:bg-amber-500/30"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            立即重试
+                          </button>
+                        )}
+                        {onCancelRun && (
+                          <button
+                            type="button"
+                            onClick={() => void onCancelRun(run.runId)}
+                            className="inline-flex items-center gap-1 rounded-md bg-zinc-900 px-2 py-1 text-[10.5px] font-medium text-zinc-300 ring-1 ring-zinc-700 transition hover:bg-rose-500/20 hover:text-rose-200 hover:ring-rose-500/40"
+                          >
+                            <X className="h-3 w-3" />
+                            取消等待
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <p className="mt-1.5 break-words font-mono text-[10.5px] leading-4 text-amber-100/80">
+                      {run.quotaWait.parsedResetTime
+                        ? "已解析重置时间（+45s 安全缓冲）· "
+                        : "未解析到明确重置时间，按退避策略等待 · "}
+                      {run.quotaWait.reason}
+                    </p>
+                  </div>
+                )}
 
                 {/* Pinned Failure / Stderr Diagnostic Banner + One-Click Retry */}
                 {run.status === "failed" && (
@@ -712,6 +788,13 @@ function TurnStatusBadge({ status }: { status: AgentRun["status"] }) {
         <span className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
           <Loader2 className="h-2.5 w-2.5 animate-spin" />
           运行中
+        </span>
+      );
+    case "waiting_quota":
+      return (
+        <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300 ring-1 ring-amber-500/30">
+          <Clock className="h-2.5 w-2.5" />
+          等待额度重置
         </span>
       );
     case "succeeded":

@@ -85,6 +85,7 @@ pub enum IssuePriority {
 pub enum AgentProvider {
     Cursor,
     Codex,
+    Antigravity,
     Gemini,
     Codebuddy,
     Claude,
@@ -97,6 +98,7 @@ impl AgentProvider {
         match self {
             AgentProvider::Cursor => "cursor",
             AgentProvider::Codex => "codex",
+            AgentProvider::Antigravity => "antigravity",
             AgentProvider::Gemini => "gemini",
             AgentProvider::Codebuddy => "codebuddy",
             AgentProvider::Claude => "claude",
@@ -328,9 +330,22 @@ pub struct Issue {
 #[serde(rename_all = "snake_case")]
 pub enum AgentRunStatus {
     Running,
+    WaitingQuota,
     Succeeded,
     Failed,
     Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaWaitInfo {
+    pub resume_at_ms: u64,
+    pub detected_at_ms: u64,
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub reason: String,
+    #[serde(default)]
+    pub parsed_reset_time: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -388,6 +403,8 @@ pub struct AgentRun {
     pub round: Option<u32>,
     #[serde(default)]
     pub transport: Option<String>, // "acp" | "cli"
+    #[serde(default)]
+    pub quota_wait: Option<QuotaWaitInfo>,
     #[serde(default)]
     pub logs: Vec<LogLine>,
 }
@@ -474,6 +491,8 @@ pub struct AdeSnapshot {
     pub runs: Vec<AgentRun>,
     pub handoffs: HashMap<IssueStatus, String>,
     pub auto_update_runtimes: bool,
+    #[serde(default = "default_true")]
+    pub auto_resume_on_quota: bool,
     pub runtime_updates: Vec<RuntimeUpdateInfo>,
     #[serde(default)]
     pub sessions: Vec<AgentSessionRecord>,
@@ -488,6 +507,13 @@ pub enum AdeStreamEvent {
     RunStarted { run: AgentRun },
     #[serde(rename_all = "camelCase")]
     RunLogAppended { run_id: String, line: LogLine },
+    #[serde(rename_all = "camelCase")]
+    RunQuotaWaiting {
+        run_id: String,
+        quota_wait: QuotaWaitInfo,
+    },
+    #[serde(rename_all = "camelCase")]
+    RunResumed { run_id: String },
     #[serde(rename_all = "camelCase")]
     RunFinished {
         run_id: String,
@@ -616,12 +642,15 @@ struct PersistedAdeState {
     handoffs: HashMap<IssueStatus, String>,
     #[serde(default = "default_true")]
     auto_update_runtimes: bool,
+    #[serde(default = "default_true")]
+    auto_resume_on_quota: bool,
     #[serde(default)]
     sessions: HashMap<String, AgentSessionRecord>,
 }
 
 struct ActiveAgentRunControl {
     cancel_flag: Arc<AtomicBool>,
+    wake_now_flag: Arc<AtomicBool>,
     pid: Arc<Mutex<Option<u32>>>,
     remote_kill_target: Arc<Mutex<Option<(SshTargetConfig, String)>>>,
     steer_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<SteerPayload>>>>,
@@ -649,7 +678,8 @@ impl AdeManager {
 
         // Local runs (or legacy foreground SSH runs) cannot survive an app exit and are marked cancelled.
         // Detached SSH runs (`remote_detached.is_some()`) stay Running so startup recovery can
-        // re-attach to the remote host and pull their final result & logs!
+        // re-attach to the remote host and pull their final result & logs.
+        // `WaitingQuota` runs stay WaitingQuota so `recover_quota_waiting_runs` resumes their countdown on startup.
         let now = now_ms();
         let mut dirty = false;
         for run in &mut loaded.runs {
@@ -731,6 +761,7 @@ impl AdeManager {
 
         for (run, agent, detached) in candidates {
             let cancel_flag = Arc::new(AtomicBool::new(false));
+            let wake_now_flag = Arc::new(AtomicBool::new(false));
             let pid_slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
             let remote_kill_slot: Arc<Mutex<Option<(SshTargetConfig, String)>>> =
                 Arc::new(Mutex::new(Some((
@@ -746,6 +777,7 @@ impl AdeManager {
                     run.run_id.clone(),
                     ActiveAgentRunControl {
                         cancel_flag: cancel_flag.clone(),
+                        wake_now_flag: wake_now_flag.clone(),
                         pid: pid_slot.clone(),
                         remote_kill_target: remote_kill_slot.clone(),
                         steer_tx: Arc::new(Mutex::new(None)),
@@ -768,6 +800,156 @@ impl AdeManager {
                     cancel_flag,
                     pid_slot,
                 );
+            });
+        }
+    }
+
+    /// Resumes countdown & auto-resume for any `WaitingQuota` runs persisted before app restart.
+    pub fn recover_quota_waiting_runs(&self, app: AppHandle, workspace: crate::workspace::WorkspaceManager) {
+        let candidates: Vec<(AgentRun, Issue, AgentProfile, QuotaWaitInfo)> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            let mut cancelled_orphans = false;
+            let now = now_ms();
+            let issues = st.issues.clone();
+            let agents = st.agents.clone();
+
+            for r in st.runs.iter_mut() {
+                if r.status != AgentRunStatus::WaitingQuota {
+                    continue;
+                }
+                let Some(qw) = r.quota_wait.clone() else {
+                    r.status = AgentRunStatus::Cancelled;
+                    r.ended_at_ms = Some(now);
+                    cancelled_orphans = true;
+                    continue;
+                };
+                let issue_opt = issues.iter().find(|i| i.id == r.issue_id).cloned();
+                let agent_opt = agents.iter().find(|a| a.id == r.agent_id).cloned();
+                match (issue_opt, agent_opt) {
+                    (Some(issue), Some(agent)) => out.push((r.clone(), issue, agent, qw)),
+                    _ => {
+                        r.status = AgentRunStatus::Cancelled;
+                        r.quota_wait = None;
+                        r.ended_at_ms = Some(now);
+                        cancelled_orphans = true;
+                    }
+                }
+            }
+            if cancelled_orphans {
+                let _ = save_persisted(&self.state_path, &st);
+            }
+            out
+        };
+
+        for (run, issue, agent, qw) in candidates {
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let wake_now_flag = Arc::new(AtomicBool::new(false));
+            let pid_slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+            let remote_kill_slot: Arc<Mutex<Option<(SshTargetConfig, String)>>> =
+                Arc::new(Mutex::new(None));
+            let steer_tx_slot: Arc<Mutex<Option<std::sync::mpsc::Sender<SteerPayload>>>> =
+                Arc::new(Mutex::new(None));
+            let is_acp_flag = Arc::new(AtomicBool::new(false));
+
+            {
+                let mut active = self.active_runs.lock().unwrap_or_else(|e| e.into_inner());
+                if active.contains_key(&run.run_id) {
+                    continue;
+                }
+                active.insert(
+                    run.run_id.clone(),
+                    ActiveAgentRunControl {
+                        cancel_flag: cancel_flag.clone(),
+                        wake_now_flag: wake_now_flag.clone(),
+                        pid: pid_slot.clone(),
+                        remote_kill_target: remote_kill_slot.clone(),
+                        steer_tx: steer_tx_slot.clone(),
+                        is_acp: is_acp_flag.clone(),
+                        issue_id: issue.id.clone(),
+                        provider: agent.provider.clone(),
+                    },
+                );
+            }
+
+            let manager = self.clone();
+            let app_clone = app.clone();
+            let ws_mgr = workspace.clone();
+            thread::spawn(move || {
+                let mut seq: u64 = run
+                    .logs
+                    .iter()
+                    .map(|l| l.seq)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                push_agent_log(
+                    &manager,
+                    &app_clone,
+                    &run.run_id,
+                    &mut seq,
+                    "system",
+                    "↻ 桌面端重启，已恢复额度冷却等待状态。".into(),
+                );
+                let outcome = wait_for_quota_reset(
+                    &manager,
+                    &app_clone,
+                    &run.run_id,
+                    &mut seq,
+                    &qw,
+                    &cancel_flag,
+                    &wake_now_flag,
+                );
+                match outcome {
+                    QuotaWaitOutcome::Cancelled => {
+                        finalize_agent_run(
+                            &manager,
+                            &app_clone,
+                            &issue.id,
+                            &agent,
+                            run.run_id,
+                            &run.trigger,
+                            run.resumed_session,
+                            AgentRunStatus::Cancelled,
+                            None,
+                            Vec::new(),
+                            Vec::new(),
+                        );
+                    }
+                    QuotaWaitOutcome::ResumeNow => {
+                        let ws_snap = ws_mgr.snapshot_light();
+                        let runtimes = detect_local_runtimes(&manager.project_config().runtimes);
+                        let host_key = agent_host_key(&agent);
+                        let resume_sid = lookup_saved_session(&manager, &issue.id, &agent, &host_key);
+                        let resume_prompt_override = if resume_sid.is_some() {
+                            Some(QUOTA_RESUME_PROMPT.to_string())
+                        } else {
+                            None
+                        };
+                        execute_agent_run(
+                            manager,
+                            app_clone,
+                            ws_snap,
+                            runtimes,
+                            issue,
+                            agent,
+                            run.run_id,
+                            run.trigger,
+                            None,
+                            resume_sid,
+                            false,
+                            qw.attempt,
+                            seq,
+                            resume_prompt_override,
+                            cancel_flag,
+                            wake_now_flag,
+                            pid_slot,
+                            remote_kill_slot,
+                            steer_tx_slot,
+                            is_acp_flag,
+                        );
+                    }
+                }
             });
         }
     }
@@ -820,6 +1002,7 @@ impl AdeManager {
             runs: st.runs.clone(),
             handoffs: st.handoffs.clone(),
             auto_update_runtimes: st.auto_update_runtimes,
+            auto_resume_on_quota: st.auto_resume_on_quota,
             runtime_updates,
             sessions: st.sessions.values().cloned().collect(),
         }
@@ -834,6 +1017,32 @@ impl AdeManager {
         self.emit_runtime_updates(app);
         self.emit_snapshot(app);
         Ok(enabled)
+    }
+
+    pub fn auto_resume_on_quota(&self) -> bool {
+        self.state
+            .lock()
+            .map(|st| st.auto_resume_on_quota)
+            .unwrap_or(true)
+    }
+
+    pub fn set_auto_resume_on_quota(&self, app: &AppHandle, enabled: bool) -> Result<bool, String> {
+        {
+            let mut st = self.state.lock().map_err(|_| "ADE 状态锁异常".to_string())?;
+            st.auto_resume_on_quota = enabled;
+            let _ = save_persisted(&self.state_path, &st);
+        }
+        self.emit_snapshot(app);
+        Ok(enabled)
+    }
+
+    pub fn resume_waiting_run_now(&self, run_id: &str) -> Result<(), String> {
+        let active = self.active_runs.lock().map_err(|_| "ADE 状态锁异常".to_string())?;
+        let Some(ctrl) = active.get(run_id) else {
+            return Err("该 Agent 任务未处于等待冷却状态".into());
+        };
+        ctrl.wake_now_flag.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     pub fn check_and_update_runtimes(
@@ -1702,6 +1911,7 @@ impl AdeManager {
                 phase: if is_supervised { Some("worker".into()) } else { None },
                 round: if is_supervised { Some(1) } else { None },
                 transport: None,
+                quota_wait: None,
                 logs: Vec::new(),
             };
 
@@ -1714,6 +1924,7 @@ impl AdeManager {
         };
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let wake_now_flag = Arc::new(AtomicBool::new(false));
         let pid_slot: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
         let remote_kill_slot: Arc<Mutex<Option<(SshTargetConfig, String)>>> =
             Arc::new(Mutex::new(None));
@@ -1726,6 +1937,7 @@ impl AdeManager {
                 run_summary.run_id.clone(),
                 ActiveAgentRunControl {
                     cancel_flag: cancel_flag.clone(),
+                    wake_now_flag: wake_now_flag.clone(),
                     pid: pid_slot.clone(),
                     remote_kill_target: remote_kill_slot.clone(),
                     steer_tx: steer_tx_slot.clone(),
@@ -1769,6 +1981,7 @@ impl AdeManager {
                     fresh_session,
                     now,
                     cancel_flag,
+                    wake_now_flag,
                     pid_slot,
                     remote_kill_slot,
                     steer_tx_slot,
@@ -1789,7 +2002,11 @@ impl AdeManager {
                     prompt_note,
                     resume_session_id,
                     fresh_session,
+                    0,
+                    1,
+                    None,
                     cancel_flag,
+                    wake_now_flag,
                     pid_slot,
                     remote_kill_slot,
                     steer_tx_slot,
@@ -2460,6 +2677,638 @@ fn clear_saved_session(manager: &AdeManager, issue_id: &str, agent_id: &str) {
     }
 }
 
+fn lookup_saved_session(
+    manager: &AdeManager,
+    issue_id: &str,
+    agent: &AgentProfile,
+    host_key: &str,
+) -> Option<String> {
+    if !provider_supports_session_resume(&agent.provider) {
+        return None;
+    }
+    let key = session_storage_key(issue_id, &agent.id);
+    let st = manager.state.lock().ok()?;
+    st.sessions.get(&key).and_then(|rec| {
+        if rec.provider == agent.provider
+            && rec.host_key == host_key
+            && !rec.session_id.trim().is_empty()
+        {
+            Some(rec.session_id.clone())
+        } else {
+            None
+        }
+    })
+}
+
+// ---------- Quota-Reset Detection & Auto-Resume ----------
+
+const QUOTA_SAFETY_BUFFER_MS: u64 = 45_000;
+const QUOTA_MAX_WAIT_MS: u64 = 6 * 3600 * 1000;
+const QUOTA_MAX_ATTEMPTS: u32 = 3;
+const QUOTA_RESUME_PROMPT: &str = "上次执行因模型额度受限中断，现额度已重置，请从中断处继续完成当前 Issue 的剩余工作，并在完成后给出清晰变更与验证说明。";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct QuotaLimitDetection {
+    reason: String,
+    wait_ms: u64,
+    parsed_reset_time: bool,
+    exceeds_max_wait: bool,
+}
+
+enum QuotaWaitOutcome {
+    ResumeNow,
+    Cancelled,
+}
+
+fn fallback_quota_backoff_ms(next_attempt: u32) -> u64 {
+    match next_attempt {
+        1 => 10 * 60_000,
+        2 => 20 * 60_000,
+        _ => 30 * 60_000,
+    }
+}
+
+fn is_quota_signal_line(line: &LogLine) -> bool {
+    let lower = line.text.to_ascii_lowercase();
+    const STRONG_SIGNALS: &[&str] = &[
+        "usage limit",
+        "5-hour limit",
+        "5 hour limit",
+        "rate limit",
+        "rate_limit",
+        "quota exceeded",
+        "quota exhausted",
+        "resource_exhausted",
+        "resource exhausted",
+        "too many requests",
+        "hit your limit",
+        "limit reached",
+        "insufficient_quota",
+        "capacity exhausted",
+        "overloaded_error",
+    ];
+    if STRONG_SIGNALS.iter().any(|s| lower.contains(s)) {
+        return true;
+    }
+    if lower.contains("http 429")
+        || lower.contains("status 429")
+        || lower.contains("error 429")
+        || lower.contains("429 too many")
+        || lower.contains("\"code\": 429")
+        || lower.contains("\"code\":429")
+    {
+        return true;
+    }
+    line.stream == "stderr" && lower.contains("429")
+}
+
+fn is_weekly_cap_text(lower: &str) -> bool {
+    const WEEKLY_SIGNALS: &[&str] = &[
+        "weekly limit",
+        "weekly cap",
+        "resets monday",
+        "resets tuesday",
+        "resets wednesday",
+        "resets thursday",
+        "resets friday",
+        "resets saturday",
+        "resets sunday",
+    ];
+    WEEKLY_SIGNALS.iter().any(|s| lower.contains(s))
+}
+
+fn detect_quota_exhaustion(
+    logs: &[LogLine],
+    now_epoch_ms: u64,
+    next_attempt: u32,
+) -> Option<QuotaLimitDetection> {
+    let start = logs.len().saturating_sub(40);
+    let tail = &logs[start..];
+
+    let mut matched_indices: Vec<usize> = Vec::new();
+    for (i, line) in tail.iter().enumerate() {
+        if is_quota_signal_line(line) {
+            matched_indices.push(i);
+        }
+    }
+    if matched_indices.is_empty() {
+        return None;
+    }
+
+    // Prefer stderr match as the display reason, otherwise latest match.
+    let reason_idx = matched_indices
+        .iter()
+        .rev()
+        .copied()
+        .find(|&i| tail[i].stream == "stderr")
+        .unwrap_or(*matched_indices.last().unwrap());
+    let reason_raw = tail[reason_idx].text.trim();
+    let reason = truncate_chars(reason_raw, 140);
+
+    // Combine matched lines and immediate neighbors for reset-time parsing.
+    let mut context_parts: Vec<&str> = Vec::new();
+    let mut included = vec![false; tail.len()];
+    for &idx in &matched_indices {
+        for j in idx.saturating_sub(1)..=(idx + 1).min(tail.len() - 1) {
+            if !included[j] {
+                included[j] = true;
+                context_parts.push(tail[j].text.trim());
+            }
+        }
+    }
+    let combined = context_parts.join("\n");
+    let combined_lower = combined.to_ascii_lowercase();
+
+    let parsed_wait = parse_relative_wait_ms(&combined_lower)
+        .or_else(|| parse_iso8601_wait_ms(&combined, now_epoch_ms))
+        .or_else(|| parse_clock_reset_wait_ms(&combined_lower, now_epoch_ms));
+
+    if is_weekly_cap_text(&combined_lower) {
+        return Some(QuotaLimitDetection {
+            reason,
+            wait_ms: parsed_wait.unwrap_or(QUOTA_MAX_WAIT_MS + 1),
+            parsed_reset_time: true,
+            exceeds_max_wait: true,
+        });
+    }
+
+    match parsed_wait {
+        Some(wait_ms) => Some(QuotaLimitDetection {
+            reason,
+            wait_ms,
+            parsed_reset_time: true,
+            exceeds_max_wait: wait_ms > QUOTA_MAX_WAIT_MS,
+        }),
+        None => Some(QuotaLimitDetection {
+            reason,
+            wait_ms: fallback_quota_backoff_ms(next_attempt),
+            parsed_reset_time: false,
+            exceeds_max_wait: false,
+        }),
+    }
+}
+
+fn parse_relative_wait_ms(lower: &str) -> Option<u64> {
+    const KEYWORDS: &[&str] = &[
+        "resets in ",
+        "try again in ",
+        "retry after ",
+        "retry-after: ",
+        "retry-after:",
+        "retry-after ",
+        "wait ",
+        " in ",
+    ];
+
+    for kw in KEYWORDS {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(kw) {
+            let start = search_from + rel + kw.len();
+            let slice = lower[start..].trim_start();
+            search_from = start;
+
+            // Bare integer after `retry-after:` is seconds per HTTP RFC 9110.
+            if kw.contains("retry-after") {
+                let digits_len = slice.bytes().take_while(|b| b.is_ascii_digit()).count();
+                if digits_len > 0 {
+                    let after = slice[digits_len..].trim_start();
+                    let next_is_unit = after.starts_with('d')
+                        || after.starts_with('h')
+                        || after.starts_with('m')
+                        || after.starts_with('s');
+                    if !next_is_unit {
+                        if let Ok(secs) = slice[..digits_len].parse::<u64>() {
+                            if secs > 0 {
+                                return Some(secs.saturating_mul(1000).saturating_add(QUOTA_SAFETY_BUFFER_MS));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(ms) = parse_duration_expr_ms(slice) {
+                if ms > 0 {
+                    return Some(ms.saturating_add(QUOTA_SAFETY_BUFFER_MS));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_duration_expr_ms(s: &str) -> Option<u64> {
+    let mut rest = s;
+    let mut total_secs: u64 = 0;
+    let mut matched_any = false;
+
+    loop {
+        let trimmed = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+        let trimmed = trimmed.strip_prefix("and ").unwrap_or(trimmed);
+        let digits_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len == 0 {
+            break;
+        }
+        let val: u64 = trimmed[..digits_len].parse().ok()?;
+        let after_num = trimmed[digits_len..].trim_start();
+        let word_len = after_num
+            .bytes()
+            .take_while(|b| b.is_ascii_alphabetic())
+            .count();
+        if word_len == 0 {
+            break;
+        }
+        let unit = &after_num[..word_len];
+        let mult: u64 = match unit {
+            "d" | "day" | "days" => 86_400,
+            "h" | "hr" | "hrs" | "hour" | "hours" => 3_600,
+            "m" | "min" | "mins" | "minute" | "minutes" => 60,
+            "s" | "sec" | "secs" | "second" | "seconds" => 1,
+            _ => break,
+        };
+        total_secs = total_secs.saturating_add(val.saturating_mul(mult));
+        matched_any = true;
+        rest = &after_num[word_len..];
+    }
+
+    if matched_any {
+        Some(total_secs.saturating_mul(1000))
+    } else {
+        None
+    }
+}
+
+/// Howard Hinnant's civil-from-days inverse: converts proleptic Gregorian `(y, m, d)` to days since 1970-01-01.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn parse_iso8601_wait_ms(text: &str, now_epoch_ms: u64) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 20 {
+        // YYYY-MM-DDTHH:MM:SS
+        if bytes[i + 4] != b'-'
+            || bytes[i + 7] != b'-'
+            || (bytes[i + 10] != b'T' && bytes[i + 10] != b't' && bytes[i + 10] != b' ')
+            || bytes[i + 13] != b':'
+            || bytes[i + 16] != b':'
+        {
+            continue;
+        }
+        let year: i64 = text.get(i..i + 4)?.parse().ok()?;
+        let month: u32 = text.get(i + 5..i + 7)?.parse().ok()?;
+        let day: u32 = text.get(i + 8..i + 10)?.parse().ok()?;
+        let hour: u64 = text.get(i + 11..i + 13)?.parse().ok()?;
+        let min: u64 = text.get(i + 14..i + 16)?.parse().ok()?;
+        let sec: u64 = text.get(i + 17..i + 19)?.parse().ok()?;
+        if !(2020..=2100).contains(&year)
+            || !(1..=12).contains(&month)
+            || !(1..=31).contains(&day)
+            || hour > 23
+            || min > 59
+            || sec > 59
+        {
+            continue;
+        }
+        let mut cursor = i + 19;
+        // Skip optional fractional seconds `.123456`
+        if bytes.get(cursor) == Some(&b'.') {
+            cursor += 1;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+        }
+        let tz_offset_secs: i64 = match bytes.get(cursor).copied() {
+            Some(b'Z' | b'z') => 0,
+            Some(sign @ (b'+' | b'-')) => {
+                let th: i64 = text.get(cursor + 1..cursor + 3)?.parse().ok()?;
+                let tm_start = if bytes.get(cursor + 3) == Some(&b':') {
+                    cursor + 4
+                } else {
+                    cursor + 3
+                };
+                let tm: i64 = text.get(tm_start..tm_start + 2)?.parse().ok()?;
+                let total = th * 3600 + tm * 60;
+                if sign == b'+' { total } else { -total }
+            }
+            _ => continue,
+        };
+
+        let days = days_from_civil(year, month, day);
+        let target_secs = days
+            .saturating_mul(86_400)
+            .saturating_add((hour * 3600 + min * 60 + sec) as i64)
+            .saturating_sub(tz_offset_secs);
+        if target_secs <= 0 {
+            continue;
+        }
+        let target_ms = (target_secs as u64).saturating_mul(1000);
+        if target_ms <= now_epoch_ms {
+            continue;
+        }
+        return Some(target_ms.saturating_sub(now_epoch_ms).saturating_add(QUOTA_SAFETY_BUFFER_MS));
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn local_time_of_day_secs() -> u64 {
+    #[repr(C)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    extern "system" {
+        fn GetLocalTime(lp_system_time: *mut SystemTime);
+    }
+    let mut st = SystemTime {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    (st.hour as u64) * 3600 + (st.minute as u64) * 60 + (st.second as u64)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn local_time_of_day_secs() -> u64 {
+    (now_ms() / 1000) % 86_400
+}
+
+#[cfg(target_os = "windows")]
+fn format_clock_time_local(epoch_ms: u64) -> String {
+    let now_wall = now_ms();
+    let delta_secs = epoch_ms.saturating_sub(now_wall) / 1000;
+    let target_tod = (local_time_of_day_secs() + delta_secs) % 86_400;
+    let h = target_tod / 3600;
+    let m = (target_tod % 3600) / 60;
+    let s = target_tod % 60;
+    format!("{:02}:{:02}:{:02}", h, m, s)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn format_clock_time_local(epoch_ms: u64) -> String {
+    let tod = (epoch_ms / 1000) % 86_400;
+    let h = tod / 3600;
+    let m = (tod % 3600) / 60;
+    let s = tod % 60;
+    format!("{:02}:{:02}:{:02} UTC", h, m, s)
+}
+
+fn format_wait_duration(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let h = total_secs / 3600;
+    let m = (total_secs % 3600) / 60;
+    let s = total_secs % 60;
+    if h > 0 {
+        format!("{}小时{}分", h, m)
+    } else if m > 0 {
+        format!("{}分{}秒", m, s)
+    } else {
+        format!("{}秒", s)
+    }
+}
+
+fn parse_clock_reset_wait_ms(lower: &str, now_epoch_ms: u64) -> Option<u64> {
+    parse_clock_reset_wait_ms_with_now(lower, now_epoch_ms, local_time_of_day_secs())
+}
+
+fn parse_clock_reset_wait_ms_with_now(
+    lower: &str,
+    now_epoch_ms: u64,
+    local_tod_secs: u64,
+) -> Option<u64> {
+    const PREFIXES: &[&str] = &["resets at ", "resets ", "until ", "after "];
+    let utc_tod_secs = (now_epoch_ms / 1000) % 86_400;
+
+    for prefix in PREFIXES {
+        let mut search_from = 0usize;
+        while let Some(rel) = lower[search_from..].find(prefix) {
+            let start = search_from + rel + prefix.len();
+            let slice = lower[start..].trim_start();
+            search_from = start;
+
+            let h_len = slice.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if h_len == 0 || h_len > 2 {
+                continue;
+            }
+            let raw_hour: u64 = slice[..h_len].parse().ok()?;
+            let mut rest = &slice[h_len..];
+
+            let mut minute: u64 = 0;
+            let mut has_colon_min = false;
+            if let Some(after_colon) = rest.strip_prefix(':') {
+                let m_len = after_colon
+                    .bytes()
+                    .take_while(|b| b.is_ascii_digit())
+                    .count();
+                if m_len == 2 {
+                    minute = after_colon[..m_len].parse().ok()?;
+                    if minute > 59 {
+                        continue;
+                    }
+                    has_colon_min = true;
+                    rest = &after_colon[m_len..];
+                } else {
+                    continue;
+                }
+            }
+
+            let after_time = rest.trim_start();
+            let (hour24, after_ampm) = if let Some(r) = after_time.strip_prefix("am") {
+                if raw_hour == 0 || raw_hour > 12 {
+                    continue;
+                }
+                let h = if raw_hour == 12 { 0 } else { raw_hour };
+                (h, r)
+            } else if let Some(r) = after_time.strip_prefix("pm") {
+                if raw_hour == 0 || raw_hour > 12 {
+                    continue;
+                }
+                let h = if raw_hour == 12 { 12 } else { raw_hour + 12 };
+                (h, r)
+            } else if has_colon_min && raw_hour <= 23 {
+                (raw_hour, after_time)
+            } else {
+                continue;
+            };
+
+            // Avoid matching partial words like "3pmx"
+            if let Some(ch) = after_ampm.chars().next() {
+                if ch.is_ascii_alphabetic() && !after_ampm.starts_with("utc") && !after_ampm.starts_with("gmt") {
+                    continue;
+                }
+            }
+
+            let tz_tail = after_ampm.trim_start();
+            let is_utc = tz_tail.starts_with("utc") || tz_tail.starts_with("gmt");
+            let current_tod = if is_utc { utc_tod_secs } else { local_tod_secs };
+            let target_tod = hour24 * 3600 + minute * 60;
+            let wait_secs = if target_tod > current_tod.saturating_add(10) {
+                target_tod - current_tod
+            } else {
+                target_tod + 86_400 - current_tod
+            };
+            return Some(wait_secs.saturating_mul(1000).saturating_add(QUOTA_SAFETY_BUFFER_MS));
+        }
+    }
+    None
+}
+
+fn collect_run_logs_since(manager: &AdeManager, run_id: &str, min_seq: u64) -> Vec<LogLine> {
+    let Ok(st) = manager.state.lock() else {
+        return Vec::new();
+    };
+    st.runs
+        .iter()
+        .find(|r| r.run_id == run_id)
+        .map(|r| {
+            r.logs
+                .iter()
+                .filter(|l| l.seq >= min_seq)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn wait_for_quota_reset(
+    manager: &AdeManager,
+    app: &AppHandle,
+    run_id: &str,
+    seq: &mut u64,
+    quota_wait: &QuotaWaitInfo,
+    cancel_flag: &Arc<AtomicBool>,
+    wake_now_flag: &Arc<AtomicBool>,
+) -> QuotaWaitOutcome {
+    {
+        if let Ok(mut st) = manager.state.lock() {
+            if let Some(r) = st.runs.iter_mut().find(|r| r.run_id == run_id) {
+                r.status = AgentRunStatus::WaitingQuota;
+                r.quota_wait = Some(quota_wait.clone());
+            }
+            let _ = save_persisted(&manager.state_path, &st);
+        }
+    }
+    let _ = app.emit(
+        "ade-event",
+        AdeStreamEvent::RunQuotaWaiting {
+            run_id: run_id.to_string(),
+            quota_wait: quota_wait.clone(),
+        },
+    );
+    manager.emit_snapshot(app);
+
+    let remaining_ms = quota_wait.resume_at_ms.saturating_sub(now_ms());
+    let target_clock = format_clock_time_local(quota_wait.resume_at_ms);
+    let source_hint = if quota_wait.parsed_reset_time {
+        "已解析重置时间并附加 45s 缓冲"
+    } else {
+        "未解析到明确重置时间，按退避策略等待"
+    };
+    push_agent_log(
+        manager,
+        app,
+        run_id,
+        seq,
+        "system",
+        format!(
+            "⏳ 检测到额度/速率受限（第 {}/{} 次自动续跑）：{}\n   {} · 预计 {} 自动续跑（剩余 {}），可点击「立即重试」或「取消等待」。",
+            quota_wait.attempt,
+            quota_wait.max_attempts,
+            quota_wait.reason,
+            source_hint,
+            target_clock,
+            format_wait_duration(remaining_ms)
+        ),
+    );
+
+    loop {
+        if cancel_flag.load(Ordering::SeqCst) {
+            if let Ok(mut st) = manager.state.lock() {
+                if let Some(r) = st.runs.iter_mut().find(|r| r.run_id == run_id) {
+                    r.quota_wait = None;
+                }
+                let _ = save_persisted(&manager.state_path, &st);
+            }
+            return QuotaWaitOutcome::Cancelled;
+        }
+        if wake_now_flag.swap(false, Ordering::SeqCst) {
+            if let Ok(mut st) = manager.state.lock() {
+                if let Some(r) = st.runs.iter_mut().find(|r| r.run_id == run_id) {
+                    r.status = AgentRunStatus::Running;
+                    r.quota_wait = None;
+                }
+                let _ = save_persisted(&manager.state_path, &st);
+            }
+            let _ = app.emit(
+                "ade-event",
+                AdeStreamEvent::RunResumed {
+                    run_id: run_id.to_string(),
+                },
+            );
+            manager.emit_snapshot(app);
+            push_agent_log(
+                manager,
+                app,
+                run_id,
+                seq,
+                "system",
+                "⚡ 收到手动立即重试指令，提前唤醒续跑…".into(),
+            );
+            return QuotaWaitOutcome::ResumeNow;
+        }
+        if now_ms() >= quota_wait.resume_at_ms {
+            if let Ok(mut st) = manager.state.lock() {
+                if let Some(r) = st.runs.iter_mut().find(|r| r.run_id == run_id) {
+                    r.status = AgentRunStatus::Running;
+                    r.quota_wait = None;
+                }
+                let _ = save_persisted(&manager.state_path, &st);
+            }
+            let _ = app.emit(
+                "ade-event",
+                AdeStreamEvent::RunResumed {
+                    run_id: run_id.to_string(),
+                },
+            );
+            manager.emit_snapshot(app);
+            push_agent_log(
+                manager,
+                app,
+                run_id,
+                seq,
+                "system",
+                "↻ 额度冷却结束，正在自动续跑会话…".into(),
+            );
+            return QuotaWaitOutcome::ResumeNow;
+        }
+        thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
 // ---------- Agent Execution Pipeline ----------
 
 struct AcpLocalTurnOutcome {
@@ -2815,15 +3664,19 @@ fn execute_agent_run(
     run_id: String,
     trigger: String,
     prompt_note: Option<String>,
-    resume_session_id: Option<String>,
+    mut resume_session_id: Option<String>,
     fresh_session: bool,
+    mut quota_attempt: u32,
+    initial_seq: u64,
+    resume_prompt_override: Option<String>,
     cancel_flag: Arc<AtomicBool>,
+    wake_now_flag: Arc<AtomicBool>,
     pid_slot: Arc<Mutex<Option<u32>>>,
     remote_kill_slot: Arc<Mutex<Option<(SshTargetConfig, String)>>>,
     steer_tx_slot: Arc<Mutex<Option<std::sync::mpsc::Sender<SteerPayload>>>>,
     is_acp_flag: Arc<AtomicBool>,
 ) {
-    let mut seq: u64 = 1;
+    let mut seq: u64 = initial_seq;
     let project_dir = PathBuf::from(&workspace.project_root);
     let working_dir = if project_dir.is_dir() {
         project_dir
@@ -2833,6 +3686,7 @@ fn execute_agent_run(
 
     let remote_ssh = active_ssh(agent.ssh.as_ref()).cloned();
     let codex_cloud = active_codex_cloud(&agent).cloned();
+    let host_key = agent_host_key(&agent);
 
     let (before_snapshot, before_snapshot_raw) = if let Some(ssh) = &remote_ssh {
         let raw = capture_remote_worktree_snapshot_raw(ssh);
@@ -2847,66 +3701,70 @@ fn execute_agent_run(
         (None, None)
     };
 
-    push_agent_log(
-        &manager,
-        &app,
-        &run_id,
-        &mut seq,
-        "system",
-        format!(
-            "▶ Agent [{}] 开始处理 {} — {}",
-            agent.name, issue.identifier, issue.title
-        ),
-    );
-    if let Some(ref sid) = resume_session_id {
-        let short_sid = if sid.chars().count() > 16 {
-            format!("{}…", sid.chars().take(16).collect::<String>())
-        } else {
-            sid.clone()
-        };
+    if initial_seq <= 1 {
         push_agent_log(
             &manager,
             &app,
             &run_id,
             &mut seq,
             "system",
-            format!("  ↻ 续接已有 CLI 会话 ({})", short_sid),
+            format!(
+                "▶ Agent [{}] 开始处理 {} — {}",
+                agent.name, issue.identifier, issue.title
+            ),
         );
-    }
-    let cwd_log = if let Some(ssh) = &remote_ssh {
-        let dir_label = if ssh.remote_cwd.trim().is_empty() {
-            "~ (默认主目录)"
+        if let Some(ref sid) = resume_session_id {
+            let short_sid = if sid.chars().count() > 16 {
+                format!("{}…", sid.chars().take(16).collect::<String>())
+            } else {
+                sid.clone()
+            };
+            push_agent_log(
+                &manager,
+                &app,
+                &run_id,
+                &mut seq,
+                "system",
+                format!("  ↻ 续接已有 CLI 会话 ({})", short_sid),
+            );
+        }
+        let cwd_log = if let Some(ssh) = &remote_ssh {
+            let dir_label = if ssh.remote_cwd.trim().is_empty() {
+                "~ (默认主目录)"
+            } else {
+                ssh.remote_cwd.trim()
+            };
+            format!(
+                "  SSH 远程目标: {}  工作目录: {}（云端脱管模式，关闭本机不影响远端执行）",
+                ssh_target_display(ssh),
+                dir_label
+            )
+        } else if let Some(cloud) = &codex_cloud {
+            format!(
+                "  ☁ OpenAI Codex Cloud 云主机: {}（任务运行在官方云容器，同步至 Codex App / Web）",
+                codex_cloud_display_label(cloud)
+            )
         } else {
-            ssh.remote_cwd.trim()
+            format!("  工作目录: {}", working_dir.display())
         };
-        format!(
-            "  SSH 远程目标: {}  工作目录: {}（云端脱管模式，关闭本机不影响远端执行）",
-            ssh_target_display(ssh),
-            dir_label
-        )
-    } else if let Some(cloud) = &codex_cloud {
-        format!(
-            "  ☁ OpenAI Codex Cloud 云主机: {}（任务运行在官方云容器，同步至 Codex App / Web）",
-            codex_cloud_display_label(cloud)
-        )
-    } else {
-        format!("  工作目录: {}", working_dir.display())
-    };
-    push_agent_log(&manager, &app, &run_id, &mut seq, "system", cwd_log);
+        push_agent_log(&manager, &app, &run_id, &mut seq, "system", cwd_log);
+    }
 
     let full_prompt = build_agent_prompt(&agent, &issue, prompt_note.as_deref(), fresh_session);
-    let initial_prompt = if resume_session_id.is_some() {
+    let mut initial_prompt = if let Some(ov) = resume_prompt_override {
+        ov
+    } else if resume_session_id.is_some() {
         build_resume_prompt(&issue, prompt_note.as_deref())
     } else {
         full_prompt.clone()
     };
     let full_images = collect_turn_image_paths(&issue, false, fresh_session);
-    let initial_images = if resume_session_id.is_some() {
+    let mut initial_images = if resume_session_id.is_some() {
         collect_turn_image_paths(&issue, true, false)
     } else {
         full_images.clone()
     };
-    if !initial_images.is_empty() {
+    if initial_seq <= 1 && !initial_images.is_empty() {
         push_agent_log(
             &manager,
             &app,
@@ -2920,9 +3778,20 @@ fn execute_agent_run(
     let remote_runs_root = manager.project_config().remote_runs_dir;
     let protected_fragments = manager.project_config().guardrails.protected_path_fragments;
     let mut actually_resumed = resume_session_id.is_some();
-    let mut used_acp = false;
-    let (mut final_status, mut final_exit_code, mut stdout_capture) =
-        if let Some(ssh) = &remote_ssh {
+    let mut final_status;
+    let mut final_exit_code;
+    let mut stdout_capture;
+
+    loop {
+        let attempt_log_start_seq = seq;
+        let mut used_acp = false;
+        let remote_subdir = if quota_attempt == 0 {
+            format!("{}/{}", remote_runs_root, run_id)
+        } else {
+            format!("{}/{}-q{}", remote_runs_root, run_id, quota_attempt)
+        };
+
+        let (st_val, ex_val, out_val) = if let Some(ssh) = &remote_ssh {
             mark_run_transport(&manager, &app, &run_id, "cli");
             run_detached_remote_attempt(
                 &manager,
@@ -2931,7 +3800,7 @@ fn execute_agent_run(
                 &issue.id,
                 &agent,
                 &run_id,
-                &format!("{}/{}", remote_runs_root, run_id),
+                &remote_subdir,
                 &mut seq,
                 &initial_prompt,
                 &initial_images,
@@ -3009,69 +3878,152 @@ fn execute_agent_run(
                 &pid_slot,
             )
         };
+        final_status = st_val;
+        final_exit_code = ex_val;
+        stdout_capture = out_val;
 
-    // Self-healing fallback: if a resumed CLI session expired / failed cleanly before producing output,
-    // clear the stale session and retry once as a fresh session with the full Issue context.
-    if !used_acp
-        && actually_resumed
-        && final_status == AgentRunStatus::Failed
-        && !cancel_flag.load(Ordering::SeqCst)
-        && stdout_capture.iter().all(|l| l.trim().is_empty())
-    {
-        clear_saved_session(&manager, &issue.id, &agent.id);
-        actually_resumed = false;
-        if let Ok(mut st) = manager.state.lock() {
-            if let Some(r) = st.runs.iter_mut().find(|r| r.run_id == run_id) {
-                r.resumed_session = false;
-                r.session_id = None;
+        // Quota-reset auto-resume MUST run BEFORE stale-session fallback so we never wipe a valid session_id!
+        if final_status == AgentRunStatus::Failed && !cancel_flag.load(Ordering::SeqCst) {
+            let attempt_logs = collect_run_logs_since(&manager, &run_id, attempt_log_start_seq);
+            let now_ts = now_ms();
+            if let Some(det) = detect_quota_exhaustion(&attempt_logs, now_ts, quota_attempt + 1) {
+                if manager.auto_resume_on_quota() {
+                    if det.exceeds_max_wait {
+                        push_agent_log(
+                            &manager,
+                            &app,
+                            &run_id,
+                            &mut seq,
+                            "system",
+                            format!(
+                                "⚠ 检测到长周期/周额度上限（预计等待超过 6 小时，跳过自动等待）: {}",
+                                det.reason
+                            ),
+                        );
+                        break;
+                    } else if quota_attempt < QUOTA_MAX_ATTEMPTS {
+                        quota_attempt += 1;
+                        let qw = QuotaWaitInfo {
+                            resume_at_ms: now_ts.saturating_add(det.wait_ms),
+                            detected_at_ms: now_ts,
+                            attempt: quota_attempt,
+                            max_attempts: QUOTA_MAX_ATTEMPTS,
+                            reason: det.reason,
+                            parsed_reset_time: det.parsed_reset_time,
+                        };
+                        match wait_for_quota_reset(
+                            &manager,
+                            &app,
+                            &run_id,
+                            &mut seq,
+                            &qw,
+                            &cancel_flag,
+                            &wake_now_flag,
+                        ) {
+                            QuotaWaitOutcome::Cancelled => {
+                                final_status = AgentRunStatus::Cancelled;
+                                final_exit_code = None;
+                                break;
+                            }
+                            QuotaWaitOutcome::ResumeNow => {
+                                resume_session_id =
+                                    lookup_saved_session(&manager, &issue.id, &agent, &host_key);
+                                if resume_session_id.is_some() {
+                                    actually_resumed = true;
+                                    initial_prompt = QUOTA_RESUME_PROMPT.to_string();
+                                    initial_images.clear();
+                                } else {
+                                    actually_resumed = false;
+                                    initial_prompt = full_prompt.clone();
+                                    initial_images = full_images.clone();
+                                }
+                                continue;
+                            }
+                        }
+                    } else {
+                        push_agent_log(
+                            &manager,
+                            &app,
+                            &run_id,
+                            &mut seq,
+                            "system",
+                            format!(
+                                "⚠ 已达最大自动续跑次数（{}/{}），停止自动等待。",
+                                quota_attempt, QUOTA_MAX_ATTEMPTS
+                            ),
+                        );
+                        break;
+                    }
+                } else {
+                    break;
+                }
             }
         }
-        push_agent_log(
-            &manager,
-            &app,
-            &run_id,
-            &mut seq,
-            "system",
-            "↻ 旧会话已失效，自动回退为全新会话并注入完整 Issue 上下文重试…".into(),
-        );
-        let retry = if let Some(ssh) = &remote_ssh {
-            run_detached_remote_attempt(
+
+        // Self-healing fallback: if a resumed CLI session expired / failed cleanly before producing output,
+        // clear the stale session and retry once as a fresh session with the full Issue context.
+        if !used_acp
+            && actually_resumed
+            && final_status == AgentRunStatus::Failed
+            && !cancel_flag.load(Ordering::SeqCst)
+            && stdout_capture.iter().all(|l| l.trim().is_empty())
+        {
+            clear_saved_session(&manager, &issue.id, &agent.id);
+            actually_resumed = false;
+            if let Ok(mut st) = manager.state.lock() {
+                if let Some(r) = st.runs.iter_mut().find(|r| r.run_id == run_id) {
+                    r.resumed_session = false;
+                    r.session_id = None;
+                }
+            }
+            push_agent_log(
                 &manager,
                 &app,
-                ssh,
-                &issue.id,
-                &agent,
-                &run_id,
-                &format!("{}/{}-retry", remote_runs_root, run_id),
-                &mut seq,
-                &full_prompt,
-                &full_images,
-                None,
-                before_snapshot_raw.clone(),
-                &cancel_flag,
-                &pid_slot,
-                &remote_kill_slot,
-            )
-        } else {
-            run_single_attempt(
-                &manager,
-                &app,
-                &runtimes,
-                &issue.id,
-                &agent,
                 &run_id,
                 &mut seq,
-                &full_prompt,
-                &full_images,
-                None,
-                &working_dir,
-                &cancel_flag,
-                &pid_slot,
-            )
-        };
-        final_status = retry.0;
-        final_exit_code = retry.1;
-        stdout_capture = retry.2;
+                "system",
+                "↻ 旧会话已失效，自动回退为全新会话并注入完整 Issue 上下文重试…".into(),
+            );
+            let retry = if let Some(ssh) = &remote_ssh {
+                run_detached_remote_attempt(
+                    &manager,
+                    &app,
+                    ssh,
+                    &issue.id,
+                    &agent,
+                    &run_id,
+                    &format!("{}/{}-retry", remote_runs_root, run_id),
+                    &mut seq,
+                    &full_prompt,
+                    &full_images,
+                    None,
+                    before_snapshot_raw.clone(),
+                    &cancel_flag,
+                    &pid_slot,
+                    &remote_kill_slot,
+                )
+            } else {
+                run_single_attempt(
+                    &manager,
+                    &app,
+                    &runtimes,
+                    &issue.id,
+                    &agent,
+                    &run_id,
+                    &mut seq,
+                    &full_prompt,
+                    &full_images,
+                    None,
+                    &working_dir,
+                    &cancel_flag,
+                    &pid_slot,
+                )
+            };
+            final_status = retry.0;
+            final_exit_code = retry.1;
+            stdout_capture = retry.2;
+        }
+        break;
     }
 
     let changed_files = if let Some(ssh) = &remote_ssh {
@@ -3222,6 +4174,7 @@ fn finalize_agent_run(
                 r.ended_at_ms = Some(ended_at_ms);
                 r.changed_files = changed_files.clone();
                 r.summary = Some(summary.clone());
+                r.quota_wait = None;
                 // Drop large raw git snapshot once diff is finalized so ade_state.json stays lean
                 if let Some(ref mut detached) = r.remote_detached {
                     detached.before_snapshot_raw = None;
@@ -3233,6 +4186,7 @@ fn finalize_agent_run(
                     AgentRunStatus::Succeeded => "执行完成",
                     AgentRunStatus::Failed => "执行失败",
                     AgentRunStatus::Cancelled => "已取消",
+                    AgentRunStatus::WaitingQuota => "等待额度重置",
                     AgentRunStatus::Running => "运行中",
                 };
 
@@ -3401,6 +4355,15 @@ fn build_readonly_supervisor_profile(supervisor: &AgentProfile) -> AgentProfile 
                         format!("{} {}", profile.extra_args.trim(), appended)
                     };
                 }
+            }
+        }
+        AgentProvider::Antigravity => {
+            if !has_any_flag(&extra, &["--mode"]) {
+                profile.extra_args = if profile.extra_args.trim().is_empty() {
+                    "--mode plan".into()
+                } else {
+                    format!("{} --mode plan", profile.extra_args.trim())
+                };
             }
         }
         AgentProvider::Claude => {
@@ -3795,6 +4758,7 @@ fn start_followup_supervised_run(
     round: u32,
     resume_session_id: Option<String>,
     cancel_flag: &Arc<AtomicBool>,
+    wake_now_flag: &Arc<AtomicBool>,
     pid_slot: &Arc<Mutex<Option<u32>>>,
     remote_kill_slot: &Arc<Mutex<Option<(SshTargetConfig, String)>>>,
     steer_tx_slot: &Arc<Mutex<Option<std::sync::mpsc::Sender<SteerPayload>>>>,
@@ -3826,6 +4790,7 @@ fn start_followup_supervised_run(
             phase: Some(phase.to_string()),
             round: Some(round),
             transport: None,
+            quota_wait: None,
             logs: Vec::new(),
         };
         st.runs.insert(0, run.clone());
@@ -3844,6 +4809,7 @@ fn start_followup_supervised_run(
             run.run_id.clone(),
             ActiveAgentRunControl {
                 cancel_flag: cancel_flag.clone(),
+                wake_now_flag: wake_now_flag.clone(),
                 pid: pid_slot.clone(),
                 remote_kill_target: remote_kill_slot.clone(),
                 steer_tx: steer_tx_slot.clone(),
@@ -3884,6 +4850,7 @@ fn finalize_supervised_sub_run(
             r.ended_at_ms = Some(ended_at_ms);
             r.changed_files = changed_files.clone();
             r.summary = Some(summary.clone());
+            r.quota_wait = None;
             if let Some(ref mut detached) = r.remote_detached {
                 detached.before_snapshot_raw = None;
             }
@@ -4038,6 +5005,7 @@ fn execute_supervised_loop(
     fresh_session: bool,
     loop_started_at_ms: u64,
     cancel_flag: Arc<AtomicBool>,
+    wake_now_flag: Arc<AtomicBool>,
     pid_slot: Arc<Mutex<Option<u32>>>,
     remote_kill_slot: Arc<Mutex<Option<(SshTargetConfig, String)>>>,
     steer_tx_slot: Arc<Mutex<Option<std::sync::mpsc::Sender<SteerPayload>>>>,
@@ -4108,6 +5076,7 @@ fn execute_supervised_loop(
                 worker_round,
                 next_resume_sid.clone(),
                 &cancel_flag,
+                &wake_now_flag,
                 &pid_slot,
                 &remote_kill_slot,
                 &steer_tx_slot,
@@ -4130,36 +5099,48 @@ fn execute_supervised_loop(
         );
 
         let mut actually_resumed = next_resume_sid.is_some();
-        let mut used_acp = false;
         let mut guard_interrupted_reason: Option<String> = None;
+        let worker_host_key = agent_host_key(&worker);
+        let mut worker_quota_attempt: u32 = 0;
+        let mut worker_status;
+        let mut worker_exit;
+        let mut worker_stdout;
 
-        // Lazily establish persistent live session for local Worker on first round
-        if worker_remote_ssh.is_none() && worker_acp.is_none() && !worker_acp_failed_connect {
-            worker_acp = try_connect_local_live_session(
-                &manager,
-                &app,
-                &runtimes,
-                &issue.id,
-                &worker,
-                &current_run_id,
-                &mut seq,
-                &working_dir,
-                next_resume_sid.as_deref(),
-                false,
-                &pid_slot,
-            );
-            if worker_acp.is_none() {
-                worker_acp_failed_connect = true;
+        loop {
+            let attempt_log_start_seq = seq;
+            let mut used_acp = false;
+
+            // Lazily establish persistent live session for local Worker on first round
+            if worker_remote_ssh.is_none() && worker_acp.is_none() && !worker_acp_failed_connect {
+                worker_acp = try_connect_local_live_session(
+                    &manager,
+                    &app,
+                    &runtimes,
+                    &issue.id,
+                    &worker,
+                    &current_run_id,
+                    &mut seq,
+                    &working_dir,
+                    next_resume_sid.as_deref(),
+                    false,
+                    &pid_slot,
+                );
+                if worker_acp.is_none() {
+                    worker_acp_failed_connect = true;
+                }
             }
-        }
 
-        let round_images: &[String] = if worker_round == 1 {
-            &initial_round_images
-        } else {
-            &[]
-        };
-        let (mut worker_status, mut worker_exit, mut worker_stdout) =
-            if let Some(ssh) = &worker_remote_ssh {
+            let round_images: &[String] = if worker_round == 1 && worker_quota_attempt == 0 {
+                &initial_round_images
+            } else {
+                &[]
+            };
+            let remote_subdir = if worker_quota_attempt == 0 {
+                format!("{}/{}", remote_runs_root, current_run_id)
+            } else {
+                format!("{}/{}-q{}", remote_runs_root, current_run_id, worker_quota_attempt)
+            };
+            let (ws_val, we_val, wo_val) = if let Some(ssh) = &worker_remote_ssh {
                 mark_run_transport(&manager, &app, &current_run_id, "cli");
                 run_detached_remote_attempt(
                     &manager,
@@ -4168,7 +5149,7 @@ fn execute_supervised_loop(
                     &issue.id,
                     &worker,
                     &current_run_id,
-                    &format!("{}/{}", remote_runs_root, current_run_id),
+                    &remote_subdir,
                     &mut seq,
                     &next_worker_prompt,
                     round_images,
@@ -4180,7 +5161,7 @@ fn execute_supervised_loop(
                 )
             } else if let Some(ref mut live_client) = worker_acp {
                 used_acp = true;
-                if worker_round > 1 {
+                if worker_round > 1 && worker_quota_attempt == 0 {
                     mark_run_transport(&manager, &app, &current_run_id, live_client.transport_key());
                     push_agent_log(
                         &manager,
@@ -4247,67 +5228,162 @@ fn execute_supervised_loop(
                     &pid_slot,
                 )
             };
+            worker_status = ws_val;
+            worker_exit = we_val;
+            worker_stdout = wo_val;
 
-        // Self-healing fallback when a resumed CLI worker session expired silently
-        if !used_acp
-            && actually_resumed
-            && worker_status == AgentRunStatus::Failed
-            && !cancel_flag.load(Ordering::SeqCst)
-            && worker_stdout.iter().all(|l| l.trim().is_empty())
-        {
-            clear_saved_session(&manager, &issue.id, &worker.id);
-            actually_resumed = false;
-            push_agent_log(
-                &manager,
-                &app,
-                &current_run_id,
-                &mut seq,
-                "system",
-                "↻ 旧会话已失效，自动回退为全新会话重试…".into(),
-            );
-            let retry_prompt = if worker_round == 1 {
-                full_prompt.clone()
-            } else {
-                format!("{}\n\n{}", full_prompt, next_worker_prompt)
-            };
-            let retry = if let Some(ssh) = &worker_remote_ssh {
-                run_detached_remote_attempt(
+            // Quota-reset auto-resume for Worker inside supervised loop (before stale-session fallback)
+            if worker_status == AgentRunStatus::Failed
+                && guard_interrupted_reason.is_none()
+                && !cancel_flag.load(Ordering::SeqCst)
+            {
+                let attempt_logs =
+                    collect_run_logs_since(&manager, &current_run_id, attempt_log_start_seq);
+                let now_ts = now_ms();
+                if let Some(det) =
+                    detect_quota_exhaustion(&attempt_logs, now_ts, worker_quota_attempt + 1)
+                {
+                    if manager.auto_resume_on_quota() {
+                        if det.exceeds_max_wait {
+                            push_agent_log(
+                                &manager,
+                                &app,
+                                &current_run_id,
+                                &mut seq,
+                                "system",
+                                format!(
+                                    "⚠ 检测到长周期/周额度上限（预计等待超过 6 小时，跳过自动等待）: {}",
+                                    det.reason
+                                ),
+                            );
+                            break;
+                        } else if worker_quota_attempt < QUOTA_MAX_ATTEMPTS {
+                            if let Some(mut client) = worker_acp.take() {
+                                client.close(&pid_slot);
+                            }
+                            worker_acp_failed_connect = false;
+                            worker_quota_attempt += 1;
+                            let qw = QuotaWaitInfo {
+                                resume_at_ms: now_ts.saturating_add(det.wait_ms),
+                                detected_at_ms: now_ts,
+                                attempt: worker_quota_attempt,
+                                max_attempts: QUOTA_MAX_ATTEMPTS,
+                                reason: det.reason,
+                                parsed_reset_time: det.parsed_reset_time,
+                            };
+                            match wait_for_quota_reset(
+                                &manager,
+                                &app,
+                                &current_run_id,
+                                &mut seq,
+                                &qw,
+                                &cancel_flag,
+                                &wake_now_flag,
+                            ) {
+                                QuotaWaitOutcome::Cancelled => {
+                                    worker_status = AgentRunStatus::Cancelled;
+                                    worker_exit = None;
+                                    break;
+                                }
+                                QuotaWaitOutcome::ResumeNow => {
+                                    next_resume_sid = lookup_saved_session(
+                                        &manager,
+                                        &issue.id,
+                                        &worker,
+                                        &worker_host_key,
+                                    );
+                                    if next_resume_sid.is_some() {
+                                        actually_resumed = true;
+                                        next_worker_prompt = QUOTA_RESUME_PROMPT.to_string();
+                                    } else {
+                                        actually_resumed = false;
+                                        next_worker_prompt = full_prompt.clone();
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else {
+                            push_agent_log(
+                                &manager,
+                                &app,
+                                &current_run_id,
+                                &mut seq,
+                                "system",
+                                format!(
+                                    "⚠ 已达最大自动续跑次数（{}/{}），停止自动等待。",
+                                    worker_quota_attempt, QUOTA_MAX_ATTEMPTS
+                                ),
+                            );
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            // Self-healing fallback when a resumed CLI worker session expired silently
+            if !used_acp
+                && actually_resumed
+                && worker_status == AgentRunStatus::Failed
+                && !cancel_flag.load(Ordering::SeqCst)
+                && worker_stdout.iter().all(|l| l.trim().is_empty())
+            {
+                clear_saved_session(&manager, &issue.id, &worker.id);
+                actually_resumed = false;
+                push_agent_log(
                     &manager,
                     &app,
-                    ssh,
-                    &issue.id,
-                    &worker,
-                    &current_run_id,
-                    &format!("{}/{}-retry", remote_runs_root, current_run_id),
-                    &mut seq,
-                    &retry_prompt,
-                    &full_images,
-                    None,
-                    loop_before_raw.clone(),
-                    &cancel_flag,
-                    &pid_slot,
-                    &remote_kill_slot,
-                )
-            } else {
-                run_single_attempt(
-                    &manager,
-                    &app,
-                    &runtimes,
-                    &issue.id,
-                    &worker,
                     &current_run_id,
                     &mut seq,
-                    &retry_prompt,
-                    &full_images,
-                    None,
-                    &working_dir,
-                    &cancel_flag,
-                    &pid_slot,
-                )
-            };
-            worker_status = retry.0;
-            worker_exit = retry.1;
-            worker_stdout = retry.2;
+                    "system",
+                    "↻ 旧会话已失效，自动回退为全新会话重试…".into(),
+                );
+                let retry_prompt = if worker_round == 1 {
+                    full_prompt.clone()
+                } else {
+                    format!("{}\n\n{}", full_prompt, next_worker_prompt)
+                };
+                let retry = if let Some(ssh) = &worker_remote_ssh {
+                    run_detached_remote_attempt(
+                        &manager,
+                        &app,
+                        ssh,
+                        &issue.id,
+                        &worker,
+                        &current_run_id,
+                        &format!("{}/{}-retry", remote_runs_root, current_run_id),
+                        &mut seq,
+                        &retry_prompt,
+                        &full_images,
+                        None,
+                        loop_before_raw.clone(),
+                        &cancel_flag,
+                        &pid_slot,
+                        &remote_kill_slot,
+                    )
+                } else {
+                    run_single_attempt(
+                        &manager,
+                        &app,
+                        &runtimes,
+                        &issue.id,
+                        &worker,
+                        &current_run_id,
+                        &mut seq,
+                        &retry_prompt,
+                        &full_images,
+                        None,
+                        &working_dir,
+                        &cancel_flag,
+                        &pid_slot,
+                    )
+                };
+                worker_status = retry.0;
+                worker_exit = retry.1;
+                worker_stdout = retry.2;
+            }
+            break;
         }
 
         let changed_files = if let Some(ssh) = &worker_remote_ssh {
@@ -4586,6 +5662,7 @@ fn execute_supervised_loop(
             review_round,
             None, // Strictly stateless!
             &cancel_flag,
+            &wake_now_flag,
             &pid_slot,
             &remote_kill_slot,
             &steer_tx_slot,
@@ -4609,73 +5686,38 @@ fn execute_supervised_loop(
             ),
         );
 
-        let (sup_status, sup_exit, sup_stdout) = if let Some(ssh) = &supervisor_remote_ssh {
-            mark_run_transport(&manager, &app, &current_run_id, "cli");
-            run_detached_remote_attempt(
-                &manager,
-                &app,
-                ssh,
-                &issue.id,
-                &supervisor_readonly,
-                &current_run_id,
-                &format!("{}/{}", remote_runs_root, current_run_id),
-                &mut sup_seq,
-                &supervisor_prompt,
-                &full_images,
-                None,
-                None,
-                &cancel_flag,
-                &pid_slot,
-                &remote_kill_slot,
-            )
-        } else if let Some(mut sup_live) = try_connect_local_live_session(
-            &manager,
-            &app,
-            &runtimes,
-            &issue.id,
-            &supervisor_readonly,
-            &current_run_id,
-            &mut sup_seq,
-            &working_dir,
-            None, // Strictly stateless!
-            true, // Hard read-only mode enforced by Sandbox + PermissionGuard!
-            &pid_slot,
-        ) {
-            let policy = AcpPermissionPolicy::for_workspace(
-                working_dir.clone(),
-                true,
-                protected_fragments.clone(),
-            );
-            let verdict_schema = supervisor_verdict_output_schema();
-            let turn = run_live_session_turn_with_steering(
-                &mut sup_live,
-                &manager,
-                &app,
-                &current_run_id,
-                &mut sup_seq,
-                &supervisor_prompt,
-                &full_images,
-                Some(&verdict_schema),
-                &policy,
-                &cancel_flag,
-                &pid_slot,
-                None, // Supervisor review is non-interactive
-                &is_acp_flag,
-            );
-            sup_live.close(&pid_slot);
-            (turn.status, turn.exit_code, turn.output_lines)
-        } else {
-            mark_run_transport(
-                &manager,
-                &app,
-                &current_run_id,
-                if active_codex_cloud(&supervisor_readonly).is_some() {
-                    "codex_cloud"
-                } else {
-                    "cli"
-                },
-            );
-            run_single_attempt(
+        let mut sup_quota_attempt: u32 = 0;
+        let mut sup_status;
+        let mut sup_exit;
+        let mut sup_stdout;
+        loop {
+            let attempt_log_start_seq = sup_seq;
+            let mut sup_guard_reason: Option<String> = None;
+            let remote_subdir = if sup_quota_attempt == 0 {
+                format!("{}/{}", remote_runs_root, current_run_id)
+            } else {
+                format!("{}/{}-q{}", remote_runs_root, current_run_id, sup_quota_attempt)
+            };
+            let (ss, se, so) = if let Some(ssh) = &supervisor_remote_ssh {
+                mark_run_transport(&manager, &app, &current_run_id, "cli");
+                run_detached_remote_attempt(
+                    &manager,
+                    &app,
+                    ssh,
+                    &issue.id,
+                    &supervisor_readonly,
+                    &current_run_id,
+                    &remote_subdir,
+                    &mut sup_seq,
+                    &supervisor_prompt,
+                    &full_images,
+                    None,
+                    None,
+                    &cancel_flag,
+                    &pid_slot,
+                    &remote_kill_slot,
+                )
+            } else if let Some(mut sup_live) = try_connect_local_live_session(
                 &manager,
                 &app,
                 &runtimes,
@@ -4683,14 +5725,135 @@ fn execute_supervised_loop(
                 &supervisor_readonly,
                 &current_run_id,
                 &mut sup_seq,
-                &supervisor_prompt,
-                &full_images,
-                None,
                 &working_dir,
-                &cancel_flag,
+                None, // Strictly stateless!
+                true, // Hard read-only mode enforced by Sandbox + PermissionGuard!
                 &pid_slot,
-            )
-        };
+            ) {
+                let policy = AcpPermissionPolicy::for_workspace(
+                    working_dir.clone(),
+                    true,
+                    protected_fragments.clone(),
+                );
+                let verdict_schema = supervisor_verdict_output_schema();
+                let turn = run_live_session_turn_with_steering(
+                    &mut sup_live,
+                    &manager,
+                    &app,
+                    &current_run_id,
+                    &mut sup_seq,
+                    &supervisor_prompt,
+                    &full_images,
+                    Some(&verdict_schema),
+                    &policy,
+                    &cancel_flag,
+                    &pid_slot,
+                    None, // Supervisor review is non-interactive
+                    &is_acp_flag,
+                );
+                sup_guard_reason = turn.guard_interrupted_reason;
+                sup_live.close(&pid_slot);
+                (turn.status, turn.exit_code, turn.output_lines)
+            } else {
+                mark_run_transport(
+                    &manager,
+                    &app,
+                    &current_run_id,
+                    if active_codex_cloud(&supervisor_readonly).is_some() {
+                        "codex_cloud"
+                    } else {
+                        "cli"
+                    },
+                );
+                run_single_attempt(
+                    &manager,
+                    &app,
+                    &runtimes,
+                    &issue.id,
+                    &supervisor_readonly,
+                    &current_run_id,
+                    &mut sup_seq,
+                    &supervisor_prompt,
+                    &full_images,
+                    None,
+                    &working_dir,
+                    &cancel_flag,
+                    &pid_slot,
+                )
+            };
+            sup_status = ss;
+            sup_exit = se;
+            sup_stdout = so;
+
+            if sup_status == AgentRunStatus::Failed
+                && sup_guard_reason.is_none()
+                && !cancel_flag.load(Ordering::SeqCst)
+                && manager.auto_resume_on_quota()
+            {
+                let attempt_logs =
+                    collect_run_logs_since(&manager, &current_run_id, attempt_log_start_seq);
+                let now_ts = now_ms();
+                if let Some(det) =
+                    detect_quota_exhaustion(&attempt_logs, now_ts, sup_quota_attempt + 1)
+                {
+                    if det.exceeds_max_wait {
+                        push_agent_log(
+                            &manager,
+                            &app,
+                            &current_run_id,
+                            &mut sup_seq,
+                            "system",
+                            format!(
+                                "⚠ 监控 Agent 检测到长周期/周额度上限（预计等待超过 6 小时，跳过自动等待）: {}",
+                                det.reason
+                            ),
+                        );
+                        break;
+                    } else if sup_quota_attempt < QUOTA_MAX_ATTEMPTS {
+                        sup_quota_attempt += 1;
+                        let qw = QuotaWaitInfo {
+                            resume_at_ms: now_ts.saturating_add(det.wait_ms),
+                            detected_at_ms: now_ts,
+                            attempt: sup_quota_attempt,
+                            max_attempts: QUOTA_MAX_ATTEMPTS,
+                            reason: det.reason,
+                            parsed_reset_time: det.parsed_reset_time,
+                        };
+                        match wait_for_quota_reset(
+                            &manager,
+                            &app,
+                            &current_run_id,
+                            &mut sup_seq,
+                            &qw,
+                            &cancel_flag,
+                            &wake_now_flag,
+                        ) {
+                            QuotaWaitOutcome::Cancelled => {
+                                sup_status = AgentRunStatus::Cancelled;
+                                sup_exit = None;
+                                break;
+                            }
+                            QuotaWaitOutcome::ResumeNow => {
+                                continue;
+                            }
+                        }
+                    } else {
+                        push_agent_log(
+                            &manager,
+                            &app,
+                            &current_run_id,
+                            &mut sup_seq,
+                            "system",
+                            format!(
+                                "⚠ 监控 Agent 已达最大自动续跑次数（{}/{}），停止自动等待。",
+                                sup_quota_attempt, QUOTA_MAX_ATTEMPTS
+                            ),
+                        );
+                    }
+                }
+            }
+            break;
+        }
 
         let sup_raw_summary = summarize_agent_output(&sup_stdout, &sup_status, &[]);
         finalize_supervised_sub_run(
@@ -5054,6 +6217,7 @@ enum StreamProtocol {
     ClaudeCursorStreamJson,
     CodexJsonl,
     GeminiStreamJson,
+    AntigravityStreamJson,
 }
 
 impl StreamProtocol {
@@ -5063,6 +6227,7 @@ impl StreamProtocol {
             StreamProtocol::ClaudeCursorStreamJson => "claude_cursor",
             StreamProtocol::CodexJsonl => "codex",
             StreamProtocol::GeminiStreamJson => "gemini",
+            StreamProtocol::AntigravityStreamJson => "antigravity",
         }
     }
 
@@ -5071,6 +6236,7 @@ impl StreamProtocol {
             "claude_cursor" => StreamProtocol::ClaudeCursorStreamJson,
             "codex" => StreamProtocol::CodexJsonl,
             "gemini" => StreamProtocol::GeminiStreamJson,
+            "antigravity" => StreamProtocol::AntigravityStreamJson,
             _ => StreamProtocol::PlainText,
         }
     }
@@ -5414,6 +6580,56 @@ fn build_standard_provider_args(
             );
             (args, preview, protocol)
         }
+        AgentProvider::Antigravity => {
+            let mut args = vec!["-p".to_string()];
+            let protocol = if !user_set_output {
+                args.push("--output-format".to_string());
+                args.push("stream-json".to_string());
+                StreamProtocol::AntigravityStreamJson
+            } else {
+                StreamProtocol::PlainText
+            };
+            let skip_perms = !has_any_flag(
+                &extra,
+                &["--dangerously-skip-permissions", "--mode", "--sandbox"],
+            );
+            if skip_perms {
+                args.push("--dangerously-skip-permissions".to_string());
+            }
+            let mut resume_label = String::new();
+            let user_set_agy_resume =
+                user_set_resume || has_any_flag(&extra, &["--conversation", "--continue", "-c"]);
+            if let Some(sid) = resume_id {
+                if !user_set_agy_resume {
+                    args.push("--conversation".to_string());
+                    args.push(sid.to_string());
+                    resume_label = format!(" --conversation {}", short_session_preview(sid));
+                }
+            }
+            if !agent.model.is_empty() {
+                args.push("--model".to_string());
+                args.push(agent.model.clone());
+            }
+            args.extend(extra);
+            let perm_label = if skip_perms {
+                " --dangerously-skip-permissions"
+            } else {
+                ""
+            };
+            let fmt_label = if protocol == StreamProtocol::AntigravityStreamJson {
+                " --output-format stream-json"
+            } else {
+                ""
+            };
+            let preview = format!(
+                "agy -p{}{}{}{}",
+                fmt_label,
+                perm_label,
+                resume_label,
+                model_preview(&agent.model)
+            );
+            (args, preview, protocol)
+        }
         AgentProvider::Opencode => {
             let mut args = vec!["run".to_string()];
             if !agent.model.is_empty() {
@@ -5484,6 +6700,9 @@ fn build_provider_command(
             "未检测到本地 cursor-agent / agent CLI，请在 Agents 页检查运行时状态"
         }
         AgentProvider::Codex => "未检测到本地 codex CLI",
+        AgentProvider::Antigravity => {
+            "未检测到本地 agy (Antigravity) CLI，请在 Agents 页检查运行时状态"
+        }
         AgentProvider::Gemini => "未检测到本地 gemini CLI",
         AgentProvider::Codebuddy => "未检测到本地 codebuddy CLI",
         AgentProvider::Claude => "未检测到本地 claude CLI",
@@ -5973,6 +7192,126 @@ impl StreamLineDecoder {
                     "error" => {
                         self.flush_gemini_buf(&mut out.lines);
                         if let Some(msg) = obj.get("message").and_then(|v| v.as_str()) {
+                            push_multiline(&mut out.lines, "stderr", msg);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            StreamProtocol::AntigravityStreamJson => {
+                if let Some(sid) = obj
+                    .get("conversation_id")
+                    .or_else(|| obj.get("conversationId"))
+                    .or_else(|| obj.get("session_id"))
+                    .or_else(|| obj.get("sessionId"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    out.session_id = Some(sid.to_string());
+                }
+                let ev_type = obj
+                    .get("event")
+                    .or_else(|| obj.get("type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match ev_type {
+                    "text_delta" | "delta" | "assistant_delta" => {
+                        if let Some(chunk) = obj
+                            .get("delta")
+                            .or_else(|| obj.get("text"))
+                            .or_else(|| obj.get("content"))
+                            .and_then(|v| v.as_str())
+                        {
+                            self.gemini_delta_buf.push_str(chunk);
+                            while let Some(idx) = self.gemini_delta_buf.find('\n') {
+                                let line = self.gemini_delta_buf[..idx]
+                                    .trim_end_matches('\r')
+                                    .to_string();
+                                self.gemini_delta_buf.drain(..=idx);
+                                self.saw_assistant_text = true;
+                                out.lines.push(("stdout", line));
+                            }
+                        }
+                    }
+                    "assistant" | "message" => {
+                        let role = obj.get("role").and_then(|v| v.as_str()).unwrap_or("assistant");
+                        if ev_type == "assistant" || role == "assistant" {
+                            if let Some(content) = obj.get("content").and_then(|v| v.as_str()) {
+                                if !content.is_empty() {
+                                    self.flush_gemini_buf(&mut out.lines);
+                                    self.saw_assistant_text = true;
+                                    push_multiline(&mut out.lines, "stdout", content);
+                                }
+                            } else if let Some(blocks) = obj
+                                .get("message")
+                                .and_then(|m| m.get("content"))
+                                .and_then(|c| c.as_array())
+                            {
+                                self.flush_gemini_buf(&mut out.lines);
+                                for block in blocks {
+                                    let btype = block.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                                    if btype == "text" {
+                                        if let Some(text) = block.get("text").and_then(|v| v.as_str()) {
+                                            if !text.is_empty() {
+                                                self.saw_assistant_text = true;
+                                                push_multiline(&mut out.lines, "stdout", text);
+                                            }
+                                        }
+                                    } else if btype == "tool_use" {
+                                        let name = block
+                                            .get("name")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("tool");
+                                        out.lines.push(("system", format!("⚙ 调用工具: {}", name)));
+                                    }
+                                }
+                            } else if let Some(text) = obj
+                                .get("message")
+                                .and_then(|m| m.get("content"))
+                                .and_then(|c| c.as_str())
+                            {
+                                if !text.is_empty() {
+                                    self.flush_gemini_buf(&mut out.lines);
+                                    self.saw_assistant_text = true;
+                                    push_multiline(&mut out.lines, "stdout", text);
+                                }
+                            }
+                        }
+                    }
+                    "tool_call" | "tool_use" => {
+                        self.flush_gemini_buf(&mut out.lines);
+                        let name = obj
+                            .get("tool_name")
+                            .or_else(|| obj.get("name"))
+                            .or_else(|| obj.get("tool").and_then(|t| t.get("name")))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("tool");
+                        out.lines.push(("system", format!("⚙ 调用工具: {}", name)));
+                    }
+                    "result" => {
+                        self.flush_gemini_buf(&mut out.lines);
+                        let is_err = obj.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
+                        if let Some(res_text) = obj
+                            .get("result")
+                            .or_else(|| obj.get("text"))
+                            .or_else(|| obj.get("content"))
+                            .and_then(|v| v.as_str())
+                        {
+                            if is_err {
+                                push_multiline(&mut out.lines, "stderr", res_text);
+                            } else if !self.saw_assistant_text && !res_text.trim().is_empty() {
+                                self.saw_assistant_text = true;
+                                push_multiline(&mut out.lines, "stdout", res_text);
+                            }
+                        }
+                    }
+                    "error" => {
+                        self.flush_gemini_buf(&mut out.lines);
+                        if let Some(msg) = obj
+                            .get("message")
+                            .or_else(|| obj.get("error").and_then(|e| e.get("message").or(Some(e))))
+                            .and_then(|v| v.as_str())
+                        {
                             push_multiline(&mut out.lines, "stderr", msg);
                         }
                     }
@@ -6535,6 +7874,13 @@ fn summarize_agent_output(
                 out.push_str(&full_output);
             }
         }
+        AgentRunStatus::WaitingQuota => {
+            out.push_str("> 模型额度受限，正在等待冷却结束后自动续跑。");
+            if !full_output.is_empty() {
+                out.push_str("\n\n");
+                out.push_str(&full_output);
+            }
+        }
         AgentRunStatus::Running => {
             out.push_str("Agent 执行中。");
         }
@@ -6559,6 +7905,7 @@ fn default_local_cli_candidates(provider: &AgentProvider) -> &'static [&'static 
     match provider {
         AgentProvider::Cursor => &["cursor-agent", "agent"],
         AgentProvider::Codex => &["codex"],
+        AgentProvider::Antigravity => &["agy"],
         AgentProvider::Gemini => &["gemini"],
         AgentProvider::Codebuddy => &["codebuddy", "codebuddy-code", "cbc"],
         AgentProvider::Claude => &["claude"],
@@ -6592,6 +7939,7 @@ pub fn detect_local_runtimes(runtimes_cfg: &RuntimeOverridesConfig) -> Vec<Runti
     let defs: &[(AgentProvider, &str)] = &[
         (AgentProvider::Cursor, "Cursor Agent"),
         (AgentProvider::Codex, "Codex"),
+        (AgentProvider::Antigravity, "Antigravity"),
         (AgentProvider::Gemini, "Gemini CLI"),
         (AgentProvider::Codebuddy, "CodeBuddy"),
         (AgentProvider::Claude, "Claude Code"),
@@ -6643,6 +7991,11 @@ pub(crate) fn resolve_cli_on_machine(cmd: &str) -> Option<String> {
         direct_candidates.push(cursor_dir.join(format!("{}.cmd", cmd)));
         direct_candidates.push(cursor_dir.join(format!("{}.exe", cmd)));
         direct_candidates.push(cursor_dir.join(format!("{}.ps1", cmd)));
+
+        let agy_dir = PathBuf::from(&local).join("agy").join("bin");
+        direct_candidates.push(agy_dir.join(format!("{}.exe", cmd)));
+        direct_candidates.push(agy_dir.join(format!("{}.cmd", cmd)));
+        direct_candidates.push(agy_dir.join(format!("{}.ps1", cmd)));
     }
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let base = PathBuf::from(&profile);
@@ -7023,6 +8376,7 @@ fn seed_initial_state(project_cfg: &ProjectConfig) -> PersistedAdeState {
         runs: Vec::new(),
         handoffs,
         auto_update_runtimes: true,
+        auto_resume_on_quota: true,
         sessions: HashMap::new(),
     }
 }
@@ -7498,6 +8852,53 @@ fn discover_provider_models(
                 source: "preset".into(),
                 acp_supported: false,
                 note: Some("未检测到本地官方 codex CLI，已加载预设模型列表".into()),
+            }
+        }
+
+        AgentProvider::Antigravity => {
+            let mut acp_supported = false;
+            if let Some(exe) = rt_path {
+                if let Ok(acp) = probe_acp_models(&exe, &["acp"], &cwd, 12) {
+                    acp_supported = acp.acp_supported;
+                    if !acp.models.is_empty() {
+                        return ProviderModelsResponse {
+                            provider: provider.clone(),
+                            models: acp.models,
+                            current_model_id: acp.current_model_id,
+                            source: "acp".into(),
+                            acp_supported: true,
+                            note: Some(format!(
+                                "通过 Antigravity ACP (agy acp) 实时读取{}",
+                                acp.agent_title
+                                    .map(|t| format!(" ({})", t))
+                                    .unwrap_or_default()
+                            )),
+                        };
+                    }
+                }
+                if let Some((models, default_id)) = probe_antigravity_cli_models(&exe, &cwd) {
+                    return ProviderModelsResponse {
+                        provider: provider.clone(),
+                        models,
+                        current_model_id: default_id,
+                        source: "cli".into(),
+                        acp_supported: true,
+                        note: Some("通过 agy models CLI 实时读取".into()),
+                    };
+                }
+            }
+            let (models, default_id) = preset_antigravity_models();
+            ProviderModelsResponse {
+                provider: provider.clone(),
+                models,
+                current_model_id: default_id,
+                source: "preset".into(),
+                acp_supported,
+                note: Some(if acp_supported {
+                    "已通过 ACP 握手确认 Antigravity CLI 在线，已提供预设模型列表".into()
+                } else {
+                    "未检测到本地 agy CLI 或尚未登录，已加载 Antigravity 常用模型列表".into()
+                }),
             }
         }
 
@@ -8184,6 +9585,117 @@ fn preset_codex_models() -> Vec<ModelOption> {
             default_reasoning_effort: Some("low".into()),
         },
     ]
+}
+
+fn probe_antigravity_cli_models(
+    exe_path: &str,
+    cwd: &Path,
+) -> Option<(Vec<ModelOption>, Option<String>)> {
+    let (program, full_args) = wrap_windows_executable(exe_path, vec!["models".into()]);
+    let output = silent_command(&program)
+        .args(&full_args)
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_antigravity_models_text(&decode_lossy(&output.stdout))
+}
+
+fn parse_antigravity_models_text(text: &str) -> Option<(Vec<ModelOption>, Option<String>)> {
+    let mut models = Vec::new();
+    let mut default_id = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parsed = if let Some((left, right)) = trimmed.split_once('\t') {
+            Some((left.trim(), right.trim()))
+        } else if let Some((left, right)) = trimmed.split_once(" - ") {
+            Some((left.trim(), right.trim()))
+        } else if let Some((left, right)) = trimmed.split_once("  ") {
+            Some((left.trim(), right.trim()))
+        } else if !trimmed.contains(' ') && (trimmed.contains('-') || trimmed.contains('/')) {
+            Some((trimmed, trimmed))
+        } else {
+            None
+        };
+
+        let Some((id, label)) = parsed else {
+            continue;
+        };
+        if id.is_empty()
+            || id.contains(' ')
+            || id.eq_ignore_ascii_case("id")
+            || id.eq_ignore_ascii_case("model")
+        {
+            continue;
+        }
+        let name = if label.is_empty() {
+            id.to_string()
+        } else {
+            label.to_string()
+        };
+        let lower_name = name.to_ascii_lowercase();
+        let is_default = lower_name.contains("default") || lower_name.contains("current");
+        if is_default && default_id.is_none() {
+            default_id = Some(id.to_string());
+        }
+        models.push(ModelOption {
+            id: id.to_string(),
+            name,
+            description: None,
+            is_default,
+            ..Default::default()
+        });
+    }
+    if models.is_empty() {
+        None
+    } else {
+        Some((models, default_id))
+    }
+}
+
+fn preset_antigravity_models() -> (Vec<ModelOption>, Option<String>) {
+    let mut default_id: Option<String> = None;
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        let settings = PathBuf::from(home)
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("settings.json");
+        if let Ok(raw) = fs::read_to_string(settings) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                default_id = val
+                    .get("model")
+                    .and_then(|m| m.get("name").or(Some(m)))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+            }
+        }
+    }
+
+    let entries = [
+        ("gemini-4-neon-high", "Gemini 4 Neon (High)", "旗舰推理与复杂架构"),
+        ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)", "均衡旗舰推理"),
+        ("gemini-4-neon-xhigh", "Gemini 4 Neon (Extra High)", "深度推理与高难排查"),
+        ("gemini-4-carbon-high", "Gemini 4 Carbon (High)", "前沿高速推理模型"),
+        ("gemini-4-hydrogen", "Gemini 4 Hydrogen", "低延迟快速迭代（全计划可用）"),
+        ("orchestrator-default", "Orchestrator", "规划与执行协同模型"),
+    ];
+    let models = entries
+        .iter()
+        .map(|(id, name, desc)| ModelOption {
+            id: (*id).to_string(),
+            name: (*name).to_string(),
+            description: Some((*desc).to_string()),
+            is_default: default_id.as_deref() == Some(*id)
+                || (default_id.is_none() && *id == "gemini-4-neon-high"),
+            ..Default::default()
+        })
+        .collect();
+    (models, default_id)
 }
 
 fn preset_gemini_models() -> (Vec<ModelOption>, Option<String>) {
@@ -9839,6 +11351,66 @@ fi
             }
         }
 
+        AgentProvider::Antigravity => {
+            let mut acp_supported = false;
+            if let Ok(acp) =
+                probe_remote_acp_models(ssh, provider, "", &["acp"], 14, runtimes_cfg)
+            {
+                acp_supported = acp.acp_supported;
+                if !acp.models.is_empty() {
+                    return ProviderModelsResponse {
+                        provider: provider.clone(),
+                        models: acp.models,
+                        current_model_id: acp.current_model_id,
+                        source: "acp".into(),
+                        acp_supported: true,
+                        note: Some(format!(
+                            "通过 SSH ({}) Antigravity ACP 实时读取",
+                            host_label
+                        )),
+                    };
+                }
+            }
+            if let Ok(resolver) = build_remote_cli_resolver(provider, "", runtimes_cfg) {
+                let script = format!(
+                    "{}; {}; [ -n \"$_CLI\" ] && \"$_CLI\" models",
+                    remote_path_bootstrap(),
+                    resolver
+                );
+                if let Ok(out) = run_ssh_capture(ssh, &script) {
+                    if out.status.success() {
+                        if let Some((models, default_id)) =
+                            parse_antigravity_models_text(&decode_lossy(&out.stdout))
+                        {
+                            return ProviderModelsResponse {
+                                provider: provider.clone(),
+                                models,
+                                current_model_id: default_id,
+                                source: "cli".into(),
+                                acp_supported: true,
+                                note: Some(format!(
+                                    "通过 SSH ({}) agy models 实时读取",
+                                    host_label
+                                )),
+                            };
+                        }
+                    }
+                }
+            }
+            let (models, default_id) = preset_antigravity_models();
+            ProviderModelsResponse {
+                provider: provider.clone(),
+                models,
+                current_model_id: default_id,
+                source: "preset".into(),
+                acp_supported,
+                note: Some(format!(
+                    "SSH ({}) 已加载 Antigravity 常用模型列表",
+                    host_label
+                )),
+            }
+        }
+
         AgentProvider::Claude => {
             let (models, default_id) = preset_claude_models();
             ProviderModelsResponse {
@@ -10415,7 +11987,10 @@ fn install_npm_global_latest(pkg: &str, registry: Option<&str>) -> Result<(), St
 
 fn run_native_cli_update(provider: &AgentProvider, exe_path: &str) -> Result<String, String> {
     let subcmd = match provider {
-        AgentProvider::Cursor | AgentProvider::Claude | AgentProvider::Codebuddy => "update",
+        AgentProvider::Cursor
+        | AgentProvider::Antigravity
+        | AgentProvider::Claude
+        | AgentProvider::Codebuddy => "update",
         AgentProvider::Opencode => "upgrade",
         _ => return Err("该 CLI 暂不支持原生自更新".into()),
     };
@@ -10494,6 +12069,7 @@ fn provider_display_name(provider: &AgentProvider) -> &'static str {
     match provider {
         AgentProvider::Cursor => "cursor-agent",
         AgentProvider::Codex => "codex",
+        AgentProvider::Antigravity => "agy",
         AgentProvider::Gemini => "gemini",
         AgentProvider::Codebuddy => "codebuddy",
         AgentProvider::Claude => "claude",
@@ -10845,6 +12421,7 @@ fn run_remote_runtime_update(
             AgentProvider::Codex => {
                 r#"npm install -g @openai/codex@latest --no-audit --no-fund"#
             }
+            AgentProvider::Antigravity => r#""$_CLI" update"#,
             AgentProvider::Gemini => {
                 r#"npm install -g @google/gemini-cli@latest --no-audit --no-fund"#
             }
@@ -11899,5 +13476,188 @@ Host dev-linux gpu-box
         let (cut, trunc_cut) = super::truncate_diff_text("l1\nl2\nl3\nl4", 2, 1024);
         assert_eq!(cut, "l1\nl2");
         assert!(trunc_cut);
+    }
+
+    #[test]
+    fn antigravity_cli_args_stream_decoder_and_models_parser() {
+        let mut agy = AgentProfile {
+            id: "agy-1".into(),
+            name: "Antigravity".into(),
+            role: "Dev".into(),
+            provider: AgentProvider::Antigravity,
+            avatar_color: "violet".into(),
+            instructions: String::new(),
+            model: "gemini-4-neon-high".into(),
+            custom_command: String::new(),
+            extra_args: String::new(),
+            auto_move_to_review: true,
+            ssh: None,
+            codex_cloud: None,
+            created_at_ms: 0,
+        };
+
+        // 1. Default headless args + stream-json protocol
+        let (args, preview, proto) = build_standard_provider_args(&agy, Vec::new(), None, &[]);
+        assert_eq!(proto, StreamProtocol::AntigravityStreamJson);
+        assert_eq!(StreamProtocol::from_str(proto.as_str()), proto);
+        assert_eq!(
+            args,
+            vec![
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--dangerously-skip-permissions",
+                "--model",
+                "gemini-4-neon-high"
+            ]
+        );
+        assert!(preview.starts_with("agy -p --output-format stream-json --dangerously-skip-permissions"));
+
+        // 2. Conversation resume appends --conversation <id>
+        let (resume_args, _, _) =
+            build_standard_provider_args(&agy, Vec::new(), Some("conv-xyz-123"), &[]);
+        assert!(resume_args.windows(2).any(|w| w == ["--conversation", "conv-xyz-123"]));
+
+        // 3. Readonly supervisor profile injects --mode plan and omits --dangerously-skip-permissions
+        let ro = super::build_readonly_supervisor_profile(&agy);
+        assert!(ro.extra_args.contains("--mode plan"));
+        let ro_extra = split_shell_args(&ro.extra_args);
+        let (ro_args, _, _) = build_standard_provider_args(&ro, ro_extra, None, &[]);
+        assert!(!ro_args.iter().any(|a| a == "--dangerously-skip-permissions"));
+        assert!(ro_args.windows(2).any(|w| w == ["--mode", "plan"]));
+
+        // 4. StreamLineDecoder parses Antigravity NDJSON events
+        let mut dec = StreamLineDecoder::new(StreamProtocol::AntigravityStreamJson);
+        let ev1 = dec.decode_line(r#"{"event":"text_delta","conversation_id":"conv-42","delta":"Hello "}"#);
+        assert_eq!(ev1.session_id.as_deref(), Some("conv-42"));
+        assert!(ev1.lines.is_empty());
+
+        let ev2 = dec.decode_line(r#"{"event":"text_delta","delta":"world\nLine 2"}"#);
+        assert_eq!(ev2.lines, vec![("stdout", "Hello world".to_string())]);
+
+        let ev3 = dec.decode_line(r#"{"event":"tool_call","name":"read_file"}"#);
+        assert_eq!(
+            ev3.lines,
+            vec![
+                ("stdout", "Line 2".to_string()),
+                ("system", "⚙ 调用工具: read_file".to_string())
+            ]
+        );
+
+        let ev4 = dec.decode_line(r#"{"event":"error","message":"rate limited"}"#);
+        assert_eq!(ev4.lines, vec![("stderr", "rate limited".to_string())]);
+
+        // 5. `agy models` parser handles tab-separated output and default detection
+        let sample = "gemini-4-neon-high\tGemini 4 Neon (High Reasoning - Default)\ngemini-4-hydrogen\tGemini 4 Hydrogen\n";
+        let (models, default_id) = super::parse_antigravity_models_text(sample).expect("parsed");
+        assert_eq!(models.len(), 2);
+        assert_eq!(default_id.as_deref(), Some("gemini-4-neon-high"));
+        assert!(models[0].is_default);
+        assert_eq!(models[1].id, "gemini-4-hydrogen");
+
+        // 6. ACP launch spec uses `agy acp`
+        agy.ssh = None;
+        let runtimes = vec![super::RuntimeInfo {
+            provider: AgentProvider::Antigravity,
+            display_name: "Antigravity".into(),
+            command_name: "agy".into(),
+            available: true,
+            resolved_path: Some(r"C:\Users\dev\AppData\Local\agy\bin\agy.exe".into()),
+            version_hint: Some("1.0.0".into()),
+        }];
+        let acp_spec = crate::acp::resolve_acp_launch_spec(&agy, &runtimes).expect("acp spec");
+        assert_eq!(acp_spec.args, vec!["acp"]);
+        assert!(acp_spec.preview.contains("agy acp"));
+    }
+
+    #[test]
+    fn quota_exhaustion_detection_and_reset_time_parsing() {
+        use super::AgentRunStatus;
+        use crate::models::LogLine;
+        let mk = |seq: u64, stream: &str, text: &str| LogLine {
+            seq,
+            timestamp_ms: 0,
+            stream: stream.into(),
+            text: text.into(),
+        };
+        // Fixed UTC epoch: 2026-06-15T12:00:00Z
+        let now_secs = super::days_from_civil(2026, 6, 15) * 86_400 + 12 * 3600;
+        let now_epoch_ms = (now_secs as u64) * 1000;
+
+        // 1. Claude-style 5-hour limit with clock time
+        let claude_logs = vec![mk(1, "stderr", "5-hour limit reached · resets 3pm")];
+        let det = super::detect_quota_exhaustion(&claude_logs, now_epoch_ms, 1).expect("detected");
+        assert!(det.parsed_reset_time);
+        // Deterministic clock check at local 14:00:00 -> resets 3pm = 1h + 45s (<= 6h)
+        let clock_ms = super::parse_clock_reset_wait_ms_with_now(
+            "5-hour limit reached · resets 3pm",
+            now_epoch_ms,
+            14 * 3600,
+        )
+        .expect("parsed");
+        assert_eq!(clock_ms, 3600 * 1000 + super::QUOTA_SAFETY_BUFFER_MS);
+        assert!(clock_ms <= super::QUOTA_MAX_WAIT_MS);
+        // Deterministic clock check at local 22:00:00 -> next 3pm = 17h + 45s (> 6h)
+        let next_day_ms = super::parse_clock_reset_wait_ms_with_now(
+            "5-hour limit reached · resets 3pm",
+            now_epoch_ms,
+            22 * 3600,
+        )
+        .expect("parsed");
+        assert_eq!(next_day_ms, 17 * 3600 * 1000 + super::QUOTA_SAFETY_BUFFER_MS);
+        assert!(next_day_ms > super::QUOTA_MAX_WAIT_MS);
+
+        // 2. Clock time with explicit UTC timezone
+        let utc_logs = vec![mk(1, "stderr", "Usage limit reached. Resets at 15:30 UTC")];
+        let det_utc = super::detect_quota_exhaustion(&utc_logs, now_epoch_ms, 1).expect("detected");
+        assert!(det_utc.parsed_reset_time);
+        assert!(!det_utc.exceeds_max_wait);
+        assert_eq!(det_utc.wait_ms, (3 * 3600 + 30 * 60) * 1000 + super::QUOTA_SAFETY_BUFFER_MS);
+
+        // 3. Relative durations ("Try again in 2h 15m" and "Retry-After: 120")
+        let rel_logs = vec![mk(1, "stderr", "Rate limit exceeded. Try again in 2h 15m")];
+        let det_rel = super::detect_quota_exhaustion(&rel_logs, now_epoch_ms, 1).expect("detected");
+        assert!(det_rel.parsed_reset_time);
+        assert!(!det_rel.exceeds_max_wait);
+        assert_eq!(det_rel.wait_ms, (2 * 3600 + 15 * 60) * 1000 + super::QUOTA_SAFETY_BUFFER_MS);
+
+        let retry_after_logs = vec![mk(1, "stderr", "HTTP 429 Too Many Requests; Retry-After: 120")];
+        let det_ra = super::detect_quota_exhaustion(&retry_after_logs, now_epoch_ms, 1).expect("detected");
+        assert!(det_ra.parsed_reset_time);
+        assert_eq!(det_ra.wait_ms, 120 * 1000 + super::QUOTA_SAFETY_BUFFER_MS);
+
+        // 4. ISO-8601 timestamp
+        let iso_logs = vec![mk(1, "stderr", "Quota exceeded, resets at 2026-06-15T14:00:00Z")];
+        let det_iso = super::detect_quota_exhaustion(&iso_logs, now_epoch_ms, 1).expect("detected");
+        assert!(det_iso.parsed_reset_time);
+        assert!(!det_iso.exceeds_max_wait);
+        assert_eq!(det_iso.wait_ms, 2 * 3600 * 1000 + super::QUOTA_SAFETY_BUFFER_MS);
+
+        // 5. Weekly cap & >6h wait guard
+        let weekly_logs = vec![mk(1, "stderr", "Weekly limit reached, resets in 4 days")];
+        let det_wk = super::detect_quota_exhaustion(&weekly_logs, now_epoch_ms, 1).expect("detected");
+        assert!(det_wk.exceeds_max_wait);
+
+        let monday_logs = vec![mk(1, "stderr", "Usage limit reached · resets Monday")];
+        let det_mon = super::detect_quota_exhaustion(&monday_logs, now_epoch_ms, 1).expect("detected");
+        assert!(det_mon.exceeds_max_wait);
+
+        // 6. Quota error without timestamp falls back to 10m / 20m / 30m backoff
+        let bare_logs = vec![mk(1, "stderr", "Error 429: Too Many Requests")];
+        let d1 = super::detect_quota_exhaustion(&bare_logs, now_epoch_ms, 1).expect("detected");
+        let d2 = super::detect_quota_exhaustion(&bare_logs, now_epoch_ms, 2).expect("detected");
+        let d3 = super::detect_quota_exhaustion(&bare_logs, now_epoch_ms, 3).expect("detected");
+        assert!(!d1.parsed_reset_time);
+        assert_eq!(d1.wait_ms, 10 * 60_000);
+        assert_eq!(d2.wait_ms, 20 * 60_000);
+        assert_eq!(d3.wait_ms, 30 * 60_000);
+
+        // 7. Normal build error containing "429" must NOT trigger quota wait
+        let build_err = vec![mk(1, "stdout", "TypeScript error TS2345 on line 429")];
+        assert!(super::detect_quota_exhaustion(&build_err, now_epoch_ms, 1).is_none());
+
+        // 8. AgentRunStatus::WaitingQuota serde roundtrip & backward compatibility
+        let status_json = serde_json::to_string(&AgentRunStatus::WaitingQuota).expect("ser");
+        assert_eq!(status_json, "\"waiting_quota\"");
     }
 }
