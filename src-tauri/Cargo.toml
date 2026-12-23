@@ -1,12 +1,12 @@
 [package]
-name = "aide"
+name = "megacook"
 version = "0.1.0"
-description = "Aide — Agent Development Environment"
-authors = ["Aide Contributors"]
+description = "MegaCook — Agent Development Environment"
+authors = ["MegaCook Contributors"]
 edition = "2021"
 
 [lib]
-name = "aide_lib"
+name = "megacook_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

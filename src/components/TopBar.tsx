@@ -73,7 +73,7 @@ export function TopBar({
       ? snapshot.health.hasUnrealEditor && snapshot.health.hasUbt
       : Boolean(snapshot.projectRoot)
     : true;
-  const appTitle = snapshot?.projectConfig?.appTitle || "Aide";
+  const appTitle = snapshot?.projectConfig?.appTitle || "MegaCook";
   const uprojectLabel = snapshot?.uprojectName || "项目工程";
   const editorTargetLabel =
     snapshot?.projectConfig?.engine?.editorTarget ||

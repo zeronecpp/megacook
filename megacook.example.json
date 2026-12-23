@@ -1,8 +1,8 @@
 {
-  "appTitle": "Aide",
+  "appTitle": "MegaCook",
   "projectName": "MyProject",
   "issuePrefix": "PROJ",
-  "remoteRunsDir": ".aide-runs",
+  "remoteRunsDir": ".megacook-runs",
   "defaultProjectCandidates": [],
   "presetLabels": [
     "Feature",

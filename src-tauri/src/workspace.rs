@@ -86,7 +86,7 @@ impl WorkspaceManager {
         let project_root = resolve_project_root(&cfg, &bootstrap_cfg);
         let project_path = Path::new(&project_root);
 
-        // Reload with resolved project_root so `<project_root>/.aide.json` takes effect
+        // Reload with resolved project_root so `<project_root>/.megacook.json` takes effect
         let (mut project_config, project_config_source) = load_project_config(
             cfg.project_config_path.as_deref(),
             Some(project_path),

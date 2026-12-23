@@ -32,7 +32,7 @@ import type {
 
 // ---------- Browser Preview Fallback (persisted in localStorage) ----------
 
-const STORAGE_KEY = "aide_preview_state_v1";
+const STORAGE_KEY = "megacook_preview_state_v1";
 let mockAdeListeners: Array<(evt: AdeStreamEvent) => void> = [];
 const mockTimers = new Map<string, number[]>();
 const imagePreviewCache = new Map<string, string>();

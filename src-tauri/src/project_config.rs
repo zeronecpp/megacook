@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const PROJECT_CONFIG_FILENAME: &str = ".aide.json";
+pub const PROJECT_CONFIG_FILENAME: &str = ".megacook.json";
 pub const USER_PROJECT_CONFIG_FILENAME: &str = "project.config.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,7 +234,7 @@ pub struct CustomTaskStepConfig {
 }
 
 fn default_app_title() -> String {
-    "Aide".into()
+    "MegaCook".into()
 }
 
 fn default_issue_prefix() -> String {
@@ -242,7 +242,7 @@ fn default_issue_prefix() -> String {
 }
 
 fn default_remote_runs_dir() -> String {
-    ".aide-runs".into()
+    ".megacook-runs".into()
 }
 
 fn default_preset_labels() -> Vec<String> {
@@ -304,7 +304,7 @@ fn default_task_mode() -> TaskMode {
 
 /// Resolve and load `ProjectConfig` using priority order:
 /// 1. Explicit `explicit_config_path` (if provided and readable)
-/// 2. `<project_root>/.aide.json`
+/// 2. `<project_root>/.megacook.json`
 /// 3. `<config_dir>/project.config.json`
 /// 4. Built-in generic defaults
 pub fn load_project_config(
@@ -420,9 +420,9 @@ mod tests {
     #[test]
     fn default_project_config_is_generic_and_desensitized() {
         let cfg = ProjectConfig::default();
-        assert_eq!(cfg.app_title, "Aide");
+        assert_eq!(cfg.app_title, "MegaCook");
         assert_eq!(cfg.issue_prefix, "TASK");
-        assert_eq!(cfg.remote_runs_dir, ".aide-runs");
+        assert_eq!(cfg.remote_runs_dir, ".megacook-runs");
         assert!(cfg.custom_tasks.is_empty());
         assert!(cfg.runtimes.npm_registry_by_scope.is_empty());
     }
@@ -455,7 +455,7 @@ mod tests {
         sanitize_project_config(&mut parsed);
         assert_eq!(parsed.app_title, "Demo Studio");
         assert_eq!(parsed.issue_prefix, "DEMO");
-        assert_eq!(parsed.remote_runs_dir, ".aide-runs");
+        assert_eq!(parsed.remote_runs_dir, ".megacook-runs");
         assert_eq!(parsed.engine.uproject_file.as_deref(), Some("DemoGame.uproject"));
         assert_eq!(parsed.custom_tasks.len(), 1);
         assert_eq!(parsed.custom_tasks[0].id, "custom-lint");

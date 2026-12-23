@@ -391,8 +391,8 @@ pub fn probe_codex_app_server_models(
         "id": 1,
         "params": {
             "clientInfo": {
-                "name": "aide",
-                "title": "Aide",
+                "name": "megacook",
+                "title": "MegaCook",
                 "version": "0.1.0"
             }
         }
@@ -709,8 +709,8 @@ impl CodexAppServerClient {
         // 1. Official handshake: `initialize` -> `initialized`
         let init_params = json!({
             "clientInfo": {
-                "name": "aide",
-                "title": "Aide",
+                "name": "megacook",
+                "title": "MegaCook",
                 "version": "0.1.0"
             }
         });
@@ -757,7 +757,7 @@ impl CodexAppServerClient {
                 "approvalPolicy": "on-request",
                 "sandbox": if readonly_mode { "read-only" } else { "workspace-write" },
                 "ephemeral": readonly_mode,
-                "serviceName": "aide"
+                "serviceName": "megacook"
             });
             if !client.desired_model.is_empty() {
                 start_params["model"] = json!(client.desired_model);

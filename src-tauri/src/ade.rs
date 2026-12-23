@@ -7707,7 +7707,7 @@ fn probe_acp_over_command(
         "params": {
             "protocolVersion": 1,
             "clientCapabilities": {},
-            "clientInfo": { "name": "aide", "version": "0.1.0" }
+            "clientInfo": { "name": "megacook", "version": "0.1.0" }
         }
     });
     let session_req = serde_json::json!({
@@ -8677,7 +8677,7 @@ fn build_detached_remote_launch_script(
         .split('/')
         .next()
         .filter(|s| !s.is_empty())
-        .unwrap_or(".aide-runs");
+        .unwrap_or(".megacook-runs");
     let parent_runs_expr = format!("\"$HOME/\"{}", sh_escape(parent_runs_dir));
 
     let script = format!(
@@ -8689,7 +8689,7 @@ fn build_detached_remote_launch_script(
          : > \"$RDIR/stdout.log\"\n\
          : > \"$RDIR/stderr.log\"\n\
          rm -f \"$RDIR/exit_code\" \"$RDIR/exit_code.tmp\" \"$RDIR/pid\" \"$RDIR/pgid\"\n\
-         cat > \"$RDIR/run.sh\" << '__AIDE_RUN_EOF__'\n\
+         cat > \"$RDIR/run.sh\" << '__MEGACOOK_RUN_EOF__'\n\
          #!/bin/sh\n\
          RDIR=\"$1\"\n\
          echo $$ > \"$RDIR/pgid\"\n\
@@ -8701,7 +8701,7 @@ fn build_detached_remote_launch_script(
          printf '%s\\n' \"$_RC\" > \"$RDIR/exit_code.tmp\"\n\
          mv \"$RDIR/exit_code.tmp\" \"$RDIR/exit_code\"\n\
          exit \"$_RC\"\n\
-         __AIDE_RUN_EOF__\n\
+         __MEGACOOK_RUN_EOF__\n\
          chmod +x \"$RDIR/run.sh\"\n\
          if command -v setsid >/dev/null 2>&1; then\n\
            nohup setsid sh \"$RDIR/run.sh\" \"$RDIR\" </dev/null >/dev/null 2>&1 &\n\
@@ -11457,7 +11457,7 @@ Host dev-linux gpu-box
         let (launch, preview, proto) = build_detached_remote_launch_script(
             &agent,
             &ssh,
-            ".aide-runs/arun-1",
+            ".megacook-runs/arun-1",
             Some("sess-abc-123"),
             &[],
             &rt_cfg,
@@ -11474,7 +11474,7 @@ Host dev-linux gpu-box
         assert!(launch.contains("--resume"));
         assert!(launch.contains("sess-abc-123"));
 
-        let watch = build_detached_remote_watch_script(".aide-runs/arun-1", 128, 16);
+        let watch = build_detached_remote_watch_script(".megacook-runs/arun-1", 128, 16);
         assert!(watch.contains("O=128"));
         assert!(watch.contains("E=16"));
         assert!(watch.contains("DONE:%s"));

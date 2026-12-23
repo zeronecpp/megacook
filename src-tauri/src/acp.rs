@@ -789,7 +789,7 @@ impl AcpSessionClient {
             json!({
                 "protocolVersion": 1,
                 "clientCapabilities": {},
-                "clientInfo": { "name": "aide", "version": "0.1.0" }
+                "clientInfo": { "name": "megacook", "version": "0.1.0" }
             }),
             Duration::from_secs(ACP_HANDSHAKE_TIMEOUT_SECS),
         )?;

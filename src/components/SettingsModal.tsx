@@ -23,7 +23,7 @@ export function SettingsModal({ snapshot, onClose, onSave }: SettingsModalProps)
   );
   const [projectConfigPath, setProjectConfigPath] = useState(
     snapshot.projectConfigSource &&
-      !snapshot.projectConfigSource.endsWith(".aide.json") &&
+      !snapshot.projectConfigSource.endsWith(".megacook.json") &&
       !snapshot.projectConfigSource.endsWith("project.config.json")
       ? snapshot.projectConfigSource
       : "",
@@ -88,7 +88,7 @@ export function SettingsModal({ snapshot, onClose, onSave }: SettingsModalProps)
               工作区与项目配置
             </h2>
             <p className="mt-0.5 text-xs text-zinc-400">
-              自动识别项目根目录下 .aide.json 及 *.uproject 引擎关联
+              自动识别项目根目录下 .megacook.json 及 *.uproject 引擎关联
             </p>
           </div>
           <button
@@ -131,7 +131,7 @@ export function SettingsModal({ snapshot, onClose, onSave }: SettingsModalProps)
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
               <label className="text-xs font-medium text-zinc-300">
-                项目配置文件（可选，覆盖 .aide.json）
+                项目配置文件（可选，覆盖 .megacook.json）
               </label>
               {projectConfigPath && (
                 <button
@@ -149,7 +149,7 @@ export function SettingsModal({ snapshot, onClose, onSave }: SettingsModalProps)
                 type="text"
                 value={projectConfigPath}
                 onChange={(e) => setProjectConfigPath(e.target.value)}
-                placeholder="留空则自动加载 <项目根目录>/.aide.json"
+                placeholder="留空则自动加载 <项目根目录>/.megacook.json"
                 className="flex-1 rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 font-mono text-xs text-zinc-100 placeholder-zinc-500 outline-none focus:border-sky-500"
               />
               <button
@@ -163,7 +163,7 @@ export function SettingsModal({ snapshot, onClose, onSave }: SettingsModalProps)
             </div>
             <p className="truncate font-mono text-[11px] text-zinc-500">
               当前配置来源:{" "}
-              {snapshot.projectConfigSource ?? "内置通用默认配置（可放置 .aide.json 自定义）"}
+              {snapshot.projectConfigSource ?? "内置通用默认配置（可放置 .megacook.json 自定义）"}
             </p>
           </div>
 

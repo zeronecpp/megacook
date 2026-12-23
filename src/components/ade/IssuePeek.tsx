@@ -62,7 +62,7 @@ import {
   uploadImageFiles,
 } from "./ImageAttachments";
 
-const PEEK_WIDTH_KEY = "aide.issuePeekWidth";
+const PEEK_WIDTH_KEY = "megacook.issuePeekWidth";
 const DEFAULT_PEEK_WIDTH = 680;
 const MIN_PEEK_WIDTH = 480;
 const SPLIT_LAYOUT_THRESHOLD = 920;

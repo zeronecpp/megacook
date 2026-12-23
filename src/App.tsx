@@ -55,7 +55,7 @@ export function App() {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [compileBeforeLaunch, setCompileBeforeLaunch] = useState<boolean>(() => {
     try {
-      return window.localStorage.getItem("aide.compileBeforeLaunch") === "true";
+      return window.localStorage.getItem("megacook.compileBeforeLaunch") === "true";
     } catch {
       return false;
     }
@@ -65,7 +65,7 @@ export function App() {
     setCompileBeforeLaunch((prev) => {
       const next = !prev;
       try {
-        window.localStorage.setItem("aide.compileBeforeLaunch", String(next));
+        window.localStorage.setItem("megacook.compileBeforeLaunch", String(next));
       } catch {
         // ignore storage errors
       }

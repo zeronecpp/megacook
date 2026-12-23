@@ -21,10 +21,10 @@ let mockRunCounter = 1;
 const mockRuns: TaskRunSummary[] = [];
 
 const mockProjectConfig: ProjectConfig = {
-  appTitle: "Aide",
+  appTitle: "MegaCook",
   projectName: "MyProject",
   issuePrefix: "TASK",
-  remoteRunsDir: ".aide-runs",
+  remoteRunsDir: ".megacook-runs",
   defaultProjectCandidates: [],
   presetLabels: [
     "Feature",

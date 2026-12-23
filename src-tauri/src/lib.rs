@@ -429,7 +429,7 @@ pub fn run() {
             let config_dir = app
                 .path()
                 .app_config_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("aide"));
+                .unwrap_or_else(|_| std::env::temp_dir().join("megacook"));
 
             let workspace = WorkspaceManager::new(config_dir.clone());
             let initial_project_config = workspace.snapshot_light().project_config;
