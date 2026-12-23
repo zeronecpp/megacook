@@ -123,11 +123,14 @@ pub fn resolve_codex_app_server_spec(
         return None;
     }
 
-    let exe = runtimes
+    let cached = runtimes
         .iter()
         .find(|r| r.provider == AgentProvider::Codex && r.available)
-        .and_then(|r| r.resolved_path.clone())
-        .or_else(|| resolve_cli_on_machine("codex"))?;
+        .and_then(|r| r.resolved_path.clone());
+    let exe = match cached {
+        Some(ref p) if Path::new(p).is_file() => p.clone(),
+        fallback => resolve_cli_on_machine("codex").or(fallback)?,
+    };
 
     let (program, args) = build_codex_app_server_command(&exe);
     let desired_effort = extract_codex_reasoning_effort(&agent.extra_args);

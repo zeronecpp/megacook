@@ -1135,7 +1135,7 @@ export const adeApi = {
         : `data:${request.mimeType || "image/png"};base64,${request.dataBase64}`;
       const att: ImageAttachment = {
         id: `img-${now}-${Math.random().toString(36).slice(2, 6)}`,
-        name: request.name || "pasted-image.png",
+        fileName: request.fileName || "pasted-image.png",
         mimeType: request.mimeType || "image/png",
         path: dataUrl,
         sizeBytes: Math.floor((request.dataBase64.length * 3) / 4),
