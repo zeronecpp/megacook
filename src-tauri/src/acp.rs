@@ -1,7 +1,7 @@
 use crate::ade::{
     append_image_paths_to_prompt, kill_process_tree, parse_acp_session_models,
-    resolve_cli_on_machine, wrap_windows_executable, AgentProfile, AgentProvider, RuntimeInfo,
-    SteerPayload,
+    parse_iso8601_epoch_ms, resolve_cli_on_machine, wrap_windows_executable, AgentProfile,
+    AgentProvider, RuntimeInfo, SteerPayload,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -11,7 +11,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -67,12 +67,25 @@ pub enum AcpTurnStopKind {
     Failed(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredQuotaHint {
+    /// Exact Unix epoch timestamp in milliseconds when the blocking quota window resets.
+    pub reset_at_ms: Option<u64>,
+    /// True when the exhausted window is a long/weekly window (e.g., windowDurationMins >= 1440).
+    pub is_weekly_cap: bool,
+    /// Human-readable source label (e.g., "Codex account/rateLimits/read (300m, 100%)").
+    pub source: String,
+    /// True when the protocol explicitly reported a quota/rate-limit error (e.g., codexErrorInfo).
+    pub confirmed_quota_error: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct AcpTurnResult {
     pub stop_kind: AcpTurnStopKind,
     pub stdout_lines: Vec<String>,
     pub denied_permissions: u32,
     pub steer_message: Option<String>,
+    pub quota_hint: Option<StructuredQuotaHint>,
 }
 
 /// Resolves whether a local `AgentProfile` can be driven through a persistent ACP session.
@@ -686,6 +699,383 @@ enum IncomingRpc {
     Eof,
 }
 
+fn now_epoch_ms_acp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn parse_flexible_reset_timestamp_ms(val: &Value, now_epoch_ms: u64) -> Option<u64> {
+    if let Some(raw) = val
+        .as_u64()
+        .or_else(|| val.as_i64().filter(|&n| n > 0).map(|n| n as u64))
+    {
+        let ms = if raw < 100_000_000_000 {
+            raw.saturating_mul(1000)
+        } else {
+            raw
+        };
+        return (ms > now_epoch_ms).then_some(ms);
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(ms) = parse_iso8601_epoch_ms(trimmed) {
+            return (ms > now_epoch_ms).then_some(ms);
+        }
+        if let Ok(raw) = trimmed.parse::<u64>() {
+            let ms = if raw < 100_000_000_000 {
+                raw.saturating_mul(1000)
+            } else {
+                raw
+            };
+            return (ms > now_epoch_ms).then_some(ms);
+        }
+    }
+    None
+}
+
+fn parse_retry_delay_ms(key: &str, val: &Value) -> Option<u64> {
+    let is_ms_key = key.ends_with("Ms") || key.ends_with("_ms");
+    if is_ms_key {
+        if let Some(ms) = val.as_u64() {
+            return (ms > 0).then_some(ms);
+        }
+        if let Some(f) = val.as_f64() {
+            return (f > 0.0).then_some(f.ceil() as u64);
+        }
+        if let Some(s) = val.as_str() {
+            let clean = s.trim().trim_end_matches("ms").trim_end_matches("MS").trim();
+            if let Ok(f) = clean.parse::<f64>() {
+                return (f > 0.0).then_some(f.ceil() as u64);
+            }
+        }
+        return None;
+    }
+
+    if let Some(secs) = val.as_f64() {
+        return (secs > 0.0).then_some((secs * 1000.0).ceil() as u64);
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        let clean = trimmed
+            .strip_suffix('s')
+            .or_else(|| trimmed.strip_suffix('S'))
+            .unwrap_or(trimmed)
+            .trim();
+        if let Ok(secs) = clean.parse::<f64>() {
+            return (secs > 0.0).then_some((secs * 1000.0).ceil() as u64);
+        }
+    }
+    None
+}
+
+fn extract_acp_usage_limits_payload(method: &str, params: &Value) -> Option<Value> {
+    if method == "session/update" {
+        let update = params.get("update").unwrap_or(params);
+        let kind = update
+            .get("sessionUpdate")
+            .or_else(|| update.get("session_update"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if matches!(kind, "usage_update" | "rate_limit_update" | "quota_update") {
+            let has_limit_key = |obj: &Value| {
+                obj.get("limits").is_some()
+                    || obj.get("rateLimits").is_some()
+                    || obj.get("rate_limits").is_some()
+                    || obj.get("buckets").is_some()
+                    || obj.get("quota").is_some()
+            };
+            if has_limit_key(update) || update.get("_meta").is_some_and(has_limit_key) {
+                return Some(update.clone());
+            }
+        }
+        return None;
+    }
+    if matches!(
+        method,
+        "session/rateLimits/updated" | "account/rateLimits/updated" | "usage/updated"
+    ) {
+        return Some(params.clone());
+    }
+    None
+}
+
+fn extract_reset_from_acp_limits_cache(
+    cached: &Value,
+    now_epoch_ms: u64,
+) -> Option<(u64, bool, String)> {
+    let mut entries: Vec<(&str, &Value)> = Vec::new();
+    let mut roots: Vec<&Value> = vec![cached];
+    if let Some(meta) = cached.get("_meta") {
+        roots.push(meta);
+    }
+    for root in roots {
+        for key in ["limits", "rateLimits", "rate_limits", "buckets"] {
+            if let Some(v) = root.get(key) {
+                if let Some(arr) = v.as_array() {
+                    for item in arr {
+                        entries.push((key, item));
+                    }
+                } else if let Some(obj) = v.as_object() {
+                    for sub in ["primary", "secondary"] {
+                        if let Some(sub_val) = obj.get(sub) {
+                            entries.push((sub, sub_val));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    struct CachedLimitWindow {
+        used_percent: f64,
+        reset_at_ms: u64,
+        is_weekly: bool,
+        label: String,
+    }
+
+    let mut windows: Vec<CachedLimitWindow> = Vec::new();
+    for (fallback_label, entry) in entries {
+        if !entry.is_object() {
+            continue;
+        }
+        let reset_at_ms = ["resetsAt", "resets_at", "resetAt", "reset_at", "resetTime", "reset_time"]
+            .iter()
+            .find_map(|k| entry.get(*k).and_then(|v| parse_flexible_reset_timestamp_ms(v, now_epoch_ms)));
+        let Some(reset_at_ms) = reset_at_ms else {
+            continue;
+        };
+
+        let used_percent = entry
+            .get("usedPercent")
+            .or_else(|| entry.get("used_percent"))
+            .and_then(|v| v.as_f64())
+            .or_else(|| {
+                entry
+                    .get("remainingFraction")
+                    .or_else(|| entry.get("remaining_fraction"))
+                    .and_then(|v| v.as_f64())
+                    .map(|f| (1.0 - f) * 100.0)
+            })
+            .or_else(|| {
+                entry
+                    .get("remainingPercent")
+                    .or_else(|| entry.get("remaining_percent"))
+                    .and_then(|v| v.as_f64())
+                    .map(|p| 100.0 - p)
+            });
+        let Some(used_percent) = used_percent else {
+            continue;
+        };
+
+        let label = entry
+            .get("id")
+            .or_else(|| entry.get("name"))
+            .or_else(|| entry.get("limitType"))
+            .or_else(|| entry.get("limit_type"))
+            .or_else(|| entry.get("window"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(fallback_label)
+            .to_string();
+        let meta_lower = [
+            entry.get("window").and_then(|v| v.as_str()).unwrap_or(""),
+            entry.get("type").and_then(|v| v.as_str()).unwrap_or(""),
+            entry.get("limitType").and_then(|v| v.as_str()).unwrap_or(""),
+            entry.get("limit_type").and_then(|v| v.as_str()).unwrap_or(""),
+            entry.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+            entry.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+        ]
+        .join(" ")
+        .to_ascii_lowercase();
+        let is_weekly = entry
+            .get("windowDurationMins")
+            .or_else(|| entry.get("window_duration_mins"))
+            .and_then(|v| v.as_u64())
+            .is_some_and(|m| m >= 1440)
+            || meta_lower.contains("week")
+            || meta_lower.contains("7d")
+            || meta_lower.contains("monthly");
+
+        windows.push(CachedLimitWindow {
+            used_percent,
+            reset_at_ms,
+            is_weekly,
+            label,
+        });
+    }
+
+    let exhausted: Vec<&CachedLimitWindow> =
+        windows.iter().filter(|w| w.used_percent >= 99.0).collect();
+    let chosen = if !exhausted.is_empty() {
+        exhausted.into_iter().max_by_key(|w| w.reset_at_ms)
+    } else {
+        windows
+            .iter()
+            .filter(|w| w.used_percent >= 90.0)
+            .max_by(|a, b| {
+                a.used_percent
+                    .partial_cmp(&b.used_percent)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.reset_at_ms.cmp(&b.reset_at_ms))
+            })
+    }?;
+
+    Some((chosen.reset_at_ms, chosen.is_weekly, chosen.label.clone()))
+}
+
+pub fn extract_acp_quota_hint(
+    err_val: &Value,
+    cached_usage_limits: Option<&Value>,
+    now_epoch_ms: u64,
+) -> Option<StructuredQuotaHint> {
+    let mut candidates: Vec<&Value> = Vec::new();
+    if let Some(d) = err_val.get("data") {
+        candidates.push(d);
+        if let Some(m) = d.get("_meta") {
+            candidates.push(m);
+        }
+    }
+    if let Some(m) = err_val.get("_meta") {
+        candidates.push(m);
+    }
+    candidates.push(err_val);
+
+    let mut is_429 = false;
+    let mut structured_type_hit = false;
+    let mut is_weekly_cap = false;
+    let mut reset_at_ms: Option<u64> = None;
+    let mut reset_source: Option<String> = None;
+
+    const TYPE_SIGNALS: &[&str] = &[
+        "ratelimit",
+        "rate_limit",
+        "usagelimit",
+        "usage_limit",
+        "quota",
+        "resource_exhausted",
+        "too_many_requests",
+    ];
+    const ABS_KEYS: &[&str] = &[
+        "resetsAt",
+        "resets_at",
+        "resetAt",
+        "reset_at",
+        "resetTime",
+        "reset_time",
+    ];
+    const DELAY_KEYS: &[&str] = &[
+        "retryAfterMs",
+        "retry_after_ms",
+        "retryAfterSeconds",
+        "retry_after_seconds",
+        "retryAfter",
+        "retry_after",
+        "retryDelay",
+        "retry_delay",
+    ];
+
+    for obj in &candidates {
+        for sk in ["statusCode", "status_code", "httpStatus", "status"] {
+            if obj.get(sk).and_then(|v| v.as_i64()) == Some(429) {
+                is_429 = true;
+            }
+        }
+        for tk in ["errorName", "errorType", "type", "limitType", "limit_type", "reason", "code"] {
+            if let Some(s) = obj.get(tk).and_then(|v| v.as_str()) {
+                let lower = s.to_ascii_lowercase();
+                if TYPE_SIGNALS.iter().any(|sig| lower.contains(sig)) {
+                    structured_type_hit = true;
+                }
+                if (tk == "limitType" || tk == "limit_type")
+                    && (lower.contains("week") || lower.contains("7d") || lower.contains("monthly"))
+                {
+                    is_weekly_cap = true;
+                }
+            }
+        }
+        if let Some(w) = obj.get("window").and_then(|v| v.as_str()) {
+            let lower = w.to_ascii_lowercase();
+            if lower.contains("week") || lower.contains("7d") || lower.contains("monthly") {
+                is_weekly_cap = true;
+            }
+        }
+        if reset_at_ms.is_none() {
+            for k in ABS_KEYS {
+                if let Some(ms) = obj
+                    .get(*k)
+                    .and_then(|v| parse_flexible_reset_timestamp_ms(v, now_epoch_ms))
+                {
+                    reset_at_ms = Some(ms);
+                    reset_source = Some(format!("ACP error.data.{}", k));
+                    break;
+                }
+            }
+        }
+        if reset_at_ms.is_none() {
+            for k in DELAY_KEYS {
+                if let Some(delay_ms) = obj.get(*k).and_then(|v| parse_retry_delay_ms(k, v)) {
+                    reset_at_ms = Some(now_epoch_ms.saturating_add(delay_ms));
+                    reset_source = Some(format!("ACP error.data.{}", k));
+                    break;
+                }
+            }
+        }
+    }
+
+    let msg_text = err_val
+        .get("message")
+        .or_else(|| err_val.get("data").and_then(|d| d.get("message")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let msg_quota_hit = [
+        "usage limit",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "quota",
+        "resource_exhausted",
+        "hit your limit",
+        "429",
+    ]
+    .iter()
+    .any(|sig| msg_text.contains(sig));
+
+    let err_code_is_server = err_val
+        .get("code")
+        .and_then(|v| v.as_i64())
+        .is_some_and(|c| (-32099..=-32000).contains(&c));
+
+    let confirmed_quota_error = is_429
+        || structured_type_hit
+        || (reset_at_ms.is_some() && (err_code_is_server || msg_quota_hit));
+
+    if !confirmed_quota_error && !msg_quota_hit {
+        return None;
+    }
+
+    if reset_at_ms.is_none() {
+        if let Some((cached_ms, cached_weekly, cached_label)) =
+            cached_usage_limits.and_then(|c| extract_reset_from_acp_limits_cache(c, now_epoch_ms))
+        {
+            reset_at_ms = Some(cached_ms);
+            is_weekly_cap = is_weekly_cap || cached_weekly;
+            reset_source = Some(format!("ACP usage_update 缓存 ({})", cached_label));
+        }
+    }
+
+    Some(StructuredQuotaHint {
+        reset_at_ms,
+        is_weekly_cap,
+        source: reset_source.unwrap_or_else(|| "ACP 限流错误".to_string()),
+        confirmed_quota_error,
+    })
+}
+
 /// Persistent bidirectional ACP client over stdio JSON-RPC 2.0.
 /// Keeps one warm subprocess alive across multi-turn supervised loops or mid-turn steers.
 pub struct AcpSessionClient {
@@ -697,6 +1087,7 @@ pub struct AcpSessionClient {
     pub session_id: String,
     pub resumed: bool,
     pub load_session_supported: bool,
+    last_usage_limits: Option<Value>,
     closed: bool,
 }
 
@@ -796,6 +1187,7 @@ impl AcpSessionClient {
             session_id: String::new(),
             resumed: false,
             load_session_supported: false,
+            last_usage_limits: None,
             closed: false,
         };
 
@@ -968,6 +1360,7 @@ impl AcpSessionClient {
                 stdout_lines: Vec::new(),
                 denied_permissions: 0,
                 steer_message: None,
+                quota_hint: None,
             };
         }
 
@@ -1024,12 +1417,16 @@ impl AcpSessionClient {
                         stdout_lines,
                         denied_permissions,
                         steer_message: pending_steer,
+                        quota_hint: None,
                     };
                 }
             }
 
             match self.rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(IncomingRpc::Notification { method, params }) => {
+                    if let Some(lim) = extract_acp_usage_limits_payload(&method, &params) {
+                        self.last_usage_limits = Some(lim);
+                    }
                     if method == "session/update" {
                         for evt in parse_acp_session_update(&params) {
                             match evt {
@@ -1143,6 +1540,7 @@ impl AcpSessionClient {
                             stdout_lines,
                             denied_permissions,
                             steer_message: None,
+                            quota_hint: None,
                         };
                     }
                     if pending_steer.is_some() {
@@ -1151,6 +1549,7 @@ impl AcpSessionClient {
                             stdout_lines,
                             denied_permissions,
                             steer_message: pending_steer,
+                            quota_hint: None,
                         };
                     }
                     if cancel_flag.load(Ordering::SeqCst) {
@@ -1159,6 +1558,7 @@ impl AcpSessionClient {
                             stdout_lines,
                             denied_permissions,
                             steer_message: None,
+                            quota_hint: None,
                         };
                     }
                     if let Some(err_val) = error {
@@ -1167,11 +1567,25 @@ impl AcpSessionClient {
                             .and_then(|v| v.as_str())
                             .unwrap_or("ACP prompt 返回错误")
                             .to_string();
+                        let quota_hint = extract_acp_quota_hint(
+                            &err_val,
+                            self.last_usage_limits.as_ref(),
+                            now_epoch_ms_acp(),
+                        );
+                        if let Some(ref hint) = quota_hint {
+                            if hint.reset_at_ms.is_some() {
+                                on_log(
+                                    "system",
+                                    format!("ℹ 已通过 {} 获取精确重置时间戳", hint.source),
+                                );
+                            }
+                        }
                         return AcpTurnResult {
                             stop_kind: AcpTurnStopKind::Failed(msg),
                             stdout_lines,
                             denied_permissions,
                             steer_message: None,
+                            quota_hint,
                         };
                     }
                     let stop_reason = result
@@ -1189,6 +1603,7 @@ impl AcpSessionClient {
                         stdout_lines,
                         denied_permissions,
                         steer_message: None,
+                        quota_hint: None,
                     };
                 }
                 Ok(IncomingRpc::Response { .. }) => {}
@@ -1206,6 +1621,7 @@ impl AcpSessionClient {
                         stdout_lines,
                         denied_permissions,
                         steer_message: pending_steer,
+                        quota_hint: None,
                     };
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1216,6 +1632,7 @@ impl AcpSessionClient {
                         stdout_lines,
                         denied_permissions,
                         steer_message: None,
+                        quota_hint: None,
                     };
                 }
             }
@@ -1588,5 +2005,86 @@ mod tests {
             select_permission_option_id(&perm_params, false).as_deref(),
             Some("reject-1")
         );
+    }
+
+    #[test]
+    fn extracts_acp_quota_hints_from_error_data_and_cached_usage_updates() {
+        let now_secs: u64 = 1_800_000_000;
+        let now_ms: u64 = now_secs * 1000;
+
+        // 1. Discussion #3012 style JSON-RPC error with Unix seconds resetsAt
+        let err_3012 = json!({
+            "code": -32029,
+            "message": "Usage limit reached",
+            "data": {
+                "statusCode": 429,
+                "resetsAt": now_secs + 1800,
+                "limitType": "five_hour"
+            }
+        });
+        let h1 = extract_acp_quota_hint(&err_3012, None, now_ms).expect("hint 3012");
+        assert_eq!(h1.reset_at_ms, Some((now_secs + 1800) * 1000));
+        assert!(h1.confirmed_quota_error);
+        assert!(!h1.is_weekly_cap);
+
+        // 2. ISO-8601 resetTime string in error.data
+        let err_iso = json!({
+            "code": -32603,
+            "message": "RESOURCE_EXHAUSTED",
+            "data": {
+                "resetTime": "2027-01-20T00:00:00Z"
+            }
+        });
+        let h_iso = extract_acp_quota_hint(&err_iso, None, now_ms).expect("hint iso");
+        assert!(h_iso.reset_at_ms.is_some());
+        assert!(h_iso.confirmed_quota_error);
+
+        // 3. Relative retryAfterSeconds and gRPC protobuf retryDelay ("45.5s")
+        let err_retry_after = json!({
+            "code": -32603,
+            "message": "Rate limit exceeded",
+            "data": { "retryAfterSeconds": 180 }
+        });
+        let h_ra = extract_acp_quota_hint(&err_retry_after, None, now_ms).expect("hint retryAfter");
+        assert_eq!(h_ra.reset_at_ms, Some(now_ms + 180_000));
+
+        let err_grpc = json!({
+            "code": -32603,
+            "message": "Quota exceeded",
+            "data": { "retryDelay": "45.5s" }
+        });
+        let h_grpc = extract_acp_quota_hint(&err_grpc, None, now_ms).expect("hint grpc");
+        assert_eq!(h_grpc.reset_at_ms, Some(now_ms + 45_500));
+
+        // 4. Discussion #2235 cached usage_update.limits fallback when error lacks timestamp
+        let update = json!({
+            "update": {
+                "sessionUpdate": "usage_update",
+                "limits": [
+                    {
+                        "id": "five_hour",
+                        "usedPercent": 100,
+                        "windowDurationMins": 300,
+                        "resetsAt": now_secs + 600
+                    },
+                    {
+                        "id": "weekly",
+                        "usedPercent": 100,
+                        "windowDurationMins": 10080,
+                        "resetsAt": now_secs + 86_400 * 3
+                    }
+                ]
+            }
+        });
+        let cached = extract_acp_usage_limits_payload("session/update", &update).expect("cached");
+        let generic_err = json!({ "code": -32603, "message": "Rate limit exceeded" });
+        let h_cached =
+            extract_acp_quota_hint(&generic_err, Some(&cached), now_ms).expect("hint cached");
+        assert_eq!(h_cached.reset_at_ms, Some((now_secs + 86_400 * 3) * 1000));
+        assert!(h_cached.is_weekly_cap);
+
+        // 5. Non-quota error returns None
+        let normal_err = json!({ "code": -32603, "message": "file not found" });
+        assert!(extract_acp_quota_hint(&normal_err, Some(&cached), now_ms).is_none());
     }
 }

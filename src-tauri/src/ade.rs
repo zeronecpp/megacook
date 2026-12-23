@@ -1,5 +1,6 @@
 use crate::acp::{
     resolve_acp_launch_spec, AcpPermissionPolicy, AcpSessionClient, AcpTurnResult, AcpTurnStopKind,
+    StructuredQuotaHint,
 };
 use crate::codex_app_server::{
     probe_codex_app_server_models, resolve_codex_app_server_spec, supervisor_verdict_output_schema,
@@ -19,7 +20,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
 #[cfg(target_os = "windows")]
@@ -2777,10 +2778,20 @@ fn is_weekly_cap_text(lower: &str) -> bool {
     WEEKLY_SIGNALS.iter().any(|s| lower.contains(s))
 }
 
+#[cfg(test)]
 fn detect_quota_exhaustion(
     logs: &[LogLine],
     now_epoch_ms: u64,
     next_attempt: u32,
+) -> Option<QuotaLimitDetection> {
+    detect_quota_exhaustion_with_hint(logs, now_epoch_ms, next_attempt, None)
+}
+
+fn detect_quota_exhaustion_with_hint(
+    logs: &[LogLine],
+    now_epoch_ms: u64,
+    next_attempt: u32,
+    structured_hint: Option<&StructuredQuotaHint>,
 ) -> Option<QuotaLimitDetection> {
     let start = logs.len().saturating_sub(40);
     let tail = &logs[start..];
@@ -2791,33 +2802,75 @@ fn detect_quota_exhaustion(
             matched_indices.push(i);
         }
     }
-    if matched_indices.is_empty() {
+    let hint_confirmed = structured_hint.is_some_and(|h| h.confirmed_quota_error);
+    if matched_indices.is_empty() && !hint_confirmed {
         return None;
     }
 
     // Prefer stderr match as the display reason, otherwise latest match.
-    let reason_idx = matched_indices
-        .iter()
-        .rev()
-        .copied()
-        .find(|&i| tail[i].stream == "stderr")
-        .unwrap_or(*matched_indices.last().unwrap());
-    let reason_raw = tail[reason_idx].text.trim();
-    let reason = truncate_chars(reason_raw, 140);
+    let reason_raw = if !matched_indices.is_empty() {
+        let reason_idx = matched_indices
+            .iter()
+            .rev()
+            .copied()
+            .find(|&i| tail[i].stream == "stderr")
+            .unwrap_or(*matched_indices.last().unwrap());
+        tail[reason_idx].text.trim()
+    } else {
+        tail.iter()
+            .rev()
+            .find(|l| l.stream == "stderr" && !l.text.trim().is_empty())
+            .map(|l| l.text.trim())
+            .unwrap_or_else(|| structured_hint.map(|h| h.source.as_str()).unwrap_or("模型额度受限"))
+    };
+    let reason = truncate_chars(reason_raw, 240);
 
     // Combine matched lines and immediate neighbors for reset-time parsing.
     let mut context_parts: Vec<&str> = Vec::new();
     let mut included = vec![false; tail.len()];
-    for &idx in &matched_indices {
-        for j in idx.saturating_sub(1)..=(idx + 1).min(tail.len() - 1) {
-            if !included[j] {
-                included[j] = true;
-                context_parts.push(tail[j].text.trim());
+    if !matched_indices.is_empty() {
+        for &idx in &matched_indices {
+            for j in idx.saturating_sub(1)..=(idx + 1).min(tail.len() - 1) {
+                if !included[j] {
+                    included[j] = true;
+                    context_parts.push(tail[j].text.trim());
+                }
             }
+        }
+    } else {
+        for line in tail.iter().rev().take(5).rev() {
+            context_parts.push(line.text.trim());
         }
     }
     let combined = context_parts.join("\n");
     let combined_lower = combined.to_ascii_lowercase();
+
+    if let Some(hint) = structured_hint {
+        if let Some(reset_at_ms) = hint.reset_at_ms {
+            if reset_at_ms > now_epoch_ms {
+                let wait_ms = reset_at_ms
+                    .saturating_sub(now_epoch_ms)
+                    .saturating_add(QUOTA_SAFETY_BUFFER_MS);
+                let exceeds_max_wait = hint.is_weekly_cap || wait_ms > QUOTA_MAX_WAIT_MS;
+                return Some(QuotaLimitDetection {
+                    reason,
+                    wait_ms,
+                    parsed_reset_time: true,
+                    exceeds_max_wait,
+                });
+            }
+        } else if hint.is_weekly_cap {
+            let parsed_wait = parse_relative_wait_ms(&combined_lower)
+                .or_else(|| parse_iso8601_wait_ms(&combined, now_epoch_ms))
+                .or_else(|| parse_clock_reset_wait_ms(&combined_lower, now_epoch_ms));
+            return Some(QuotaLimitDetection {
+                reason,
+                wait_ms: parsed_wait.unwrap_or(QUOTA_MAX_WAIT_MS + 1),
+                parsed_reset_time: true,
+                exceeds_max_wait: true,
+            });
+        }
+    }
 
     let parsed_wait = parse_relative_wait_ms(&combined_lower)
         .or_else(|| parse_iso8601_wait_ms(&combined, now_epoch_ms))
@@ -2949,73 +3002,99 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
+fn parse_iso8601_at(text: &str, i: usize) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if i + 20 > bytes.len() {
+        return None;
+    }
+    // YYYY-MM-DDTHH:MM:SS
+    if bytes[i + 4] != b'-'
+        || bytes[i + 7] != b'-'
+        || (bytes[i + 10] != b'T' && bytes[i + 10] != b't' && bytes[i + 10] != b' ')
+        || bytes[i + 13] != b':'
+        || bytes[i + 16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = text.get(i..i + 4)?.parse().ok()?;
+    let month: u32 = text.get(i + 5..i + 7)?.parse().ok()?;
+    let day: u32 = text.get(i + 8..i + 10)?.parse().ok()?;
+    let hour: u64 = text.get(i + 11..i + 13)?.parse().ok()?;
+    let min: u64 = text.get(i + 14..i + 16)?.parse().ok()?;
+    let sec: u64 = text.get(i + 17..i + 19)?.parse().ok()?;
+    if !(2020..=2100).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 59
+    {
+        return None;
+    }
+    let mut cursor = i + 19;
+    // Skip optional fractional seconds `.123456`
+    if bytes.get(cursor) == Some(&b'.') {
+        cursor += 1;
+        while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+            cursor += 1;
+        }
+    }
+    let tz_offset_secs: i64 = match bytes.get(cursor).copied() {
+        Some(b'Z' | b'z') => 0,
+        Some(sign @ (b'+' | b'-')) => {
+            let th: i64 = text.get(cursor + 1..cursor + 3)?.parse().ok()?;
+            let tm_start = if bytes.get(cursor + 3) == Some(&b':') {
+                cursor + 4
+            } else {
+                cursor + 3
+            };
+            let tm: i64 = text.get(tm_start..tm_start + 2)?.parse().ok()?;
+            let total = th * 3600 + tm * 60;
+            if sign == b'+' { total } else { -total }
+        }
+        _ => return None,
+    };
+
+    let days = days_from_civil(year, month, day);
+    let target_secs = days
+        .saturating_mul(86_400)
+        .saturating_add((hour * 3600 + min * 60 + sec) as i64)
+        .saturating_sub(tz_offset_secs);
+    if target_secs <= 0 {
+        return None;
+    }
+    Some((target_secs as u64).saturating_mul(1000))
+}
+
+pub(crate) fn parse_iso8601_epoch_ms(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 20 {
+        if let Some(ms) = parse_iso8601_at(text, i) {
+            return Some(ms);
+        }
+    }
+    None
+}
+
 fn parse_iso8601_wait_ms(text: &str, now_epoch_ms: u64) -> Option<u64> {
     let bytes = text.as_bytes();
     if bytes.len() < 20 {
         return None;
     }
     for i in 0..=bytes.len() - 20 {
-        // YYYY-MM-DDTHH:MM:SS
-        if bytes[i + 4] != b'-'
-            || bytes[i + 7] != b'-'
-            || (bytes[i + 10] != b'T' && bytes[i + 10] != b't' && bytes[i + 10] != b' ')
-            || bytes[i + 13] != b':'
-            || bytes[i + 16] != b':'
-        {
-            continue;
-        }
-        let year: i64 = text.get(i..i + 4)?.parse().ok()?;
-        let month: u32 = text.get(i + 5..i + 7)?.parse().ok()?;
-        let day: u32 = text.get(i + 8..i + 10)?.parse().ok()?;
-        let hour: u64 = text.get(i + 11..i + 13)?.parse().ok()?;
-        let min: u64 = text.get(i + 14..i + 16)?.parse().ok()?;
-        let sec: u64 = text.get(i + 17..i + 19)?.parse().ok()?;
-        if !(2020..=2100).contains(&year)
-            || !(1..=12).contains(&month)
-            || !(1..=31).contains(&day)
-            || hour > 23
-            || min > 59
-            || sec > 59
-        {
-            continue;
-        }
-        let mut cursor = i + 19;
-        // Skip optional fractional seconds `.123456`
-        if bytes.get(cursor) == Some(&b'.') {
-            cursor += 1;
-            while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
-                cursor += 1;
+        if let Some(target_ms) = parse_iso8601_at(text, i) {
+            if target_ms <= now_epoch_ms {
+                continue;
             }
+            return Some(
+                target_ms
+                    .saturating_sub(now_epoch_ms)
+                    .saturating_add(QUOTA_SAFETY_BUFFER_MS),
+            );
         }
-        let tz_offset_secs: i64 = match bytes.get(cursor).copied() {
-            Some(b'Z' | b'z') => 0,
-            Some(sign @ (b'+' | b'-')) => {
-                let th: i64 = text.get(cursor + 1..cursor + 3)?.parse().ok()?;
-                let tm_start = if bytes.get(cursor + 3) == Some(&b':') {
-                    cursor + 4
-                } else {
-                    cursor + 3
-                };
-                let tm: i64 = text.get(tm_start..tm_start + 2)?.parse().ok()?;
-                let total = th * 3600 + tm * 60;
-                if sign == b'+' { total } else { -total }
-            }
-            _ => continue,
-        };
-
-        let days = days_from_civil(year, month, day);
-        let target_secs = days
-            .saturating_mul(86_400)
-            .saturating_add((hour * 3600 + min * 60 + sec) as i64)
-            .saturating_sub(tz_offset_secs);
-        if target_secs <= 0 {
-            continue;
-        }
-        let target_ms = (target_secs as u64).saturating_mul(1000);
-        if target_ms <= now_epoch_ms {
-            continue;
-        }
-        return Some(target_ms.saturating_sub(now_epoch_ms).saturating_add(QUOTA_SAFETY_BUFFER_MS));
     }
     None
 }
@@ -3100,7 +3179,15 @@ fn parse_clock_reset_wait_ms_with_now(
     now_epoch_ms: u64,
     local_tod_secs: u64,
 ) -> Option<u64> {
-    const PREFIXES: &[&str] = &["resets at ", "resets ", "until ", "after "];
+    const PREFIXES: &[&str] = &[
+        "try again at ",
+        "retry at ",
+        "resets at ",
+        "available at ",
+        "resets ",
+        "until ",
+        "after ",
+    ];
     let utc_tod_secs = (now_epoch_ms / 1000) % 86_400;
 
     for prefix in PREFIXES {
@@ -3175,6 +3262,416 @@ fn parse_clock_reset_wait_ms_with_now(
         }
     }
     None
+}
+
+fn run_command_stdout_with_timeout(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> Option<String> {
+    let mut cmd = silent_command(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+    let stdout = child.stdout.take()?;
+    let reader_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut stdout = stdout;
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader_handle.join().ok()?;
+                if status.success() {
+                    return Some(decode_lossy(&bytes));
+                }
+                return None;
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    kill_process_tree(pid);
+                    let _ = child.wait();
+                    let _ = reader_handle.join();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            Err(_) => {
+                kill_process_tree(pid);
+                let _ = child.wait();
+                let _ = reader_handle.join();
+                return None;
+            }
+        }
+    }
+}
+
+fn parse_agy_reset_timestamp_ms(val: &serde_json::Value, now_epoch_ms: u64) -> Option<u64> {
+    if let Some(n) = val
+        .as_u64()
+        .or_else(|| val.as_i64().filter(|&x| x > 0).map(|x| x as u64))
+    {
+        let ms = if n < 100_000_000_000 {
+            n.saturating_mul(1000)
+        } else {
+            n
+        };
+        return (ms > now_epoch_ms).then_some(ms);
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(ms) = parse_iso8601_epoch_ms(trimmed) {
+            return (ms > now_epoch_ms).then_some(ms);
+        }
+        if let Ok(n) = trimmed.parse::<u64>() {
+            let ms = if n < 100_000_000_000 {
+                n.saturating_mul(1000)
+            } else {
+                n
+            };
+            return (ms > now_epoch_ms).then_some(ms);
+        }
+    }
+    None
+}
+
+fn parse_agy_window_seconds(window_str: &str) -> Option<u64> {
+    let trimmed = window_str.trim().to_ascii_lowercase();
+    let num_str = trimmed.strip_suffix('s')?;
+    num_str.trim().parse::<u64>().ok()
+}
+
+fn parse_antigravity_usage_value(stdout: &str) -> Option<serde_json::Value> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let has_usage_key = |v: &serde_json::Value| {
+        v.get("groups").is_some()
+            || v.get("buckets").is_some()
+            || v.get("command").is_some()
+            || v.get("data").and_then(|d| d.get("groups")).is_some()
+            || v.get("usage").and_then(|u| u.get("groups")).is_some()
+            || v.get("result").and_then(|r| r.get("groups")).is_some()
+    };
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if has_usage_key(&val) {
+            return Some(val);
+        }
+    }
+    for line in trimmed.lines().rev() {
+        let lt = line.trim();
+        if lt.starts_with('{') && lt.ends_with('}') {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(lt) {
+                if has_usage_key(&val) {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    if end > start {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&trimmed[start..=end]) {
+            if has_usage_key(&val) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn parse_antigravity_usage_json(
+    stdout: &str,
+    model_id: &str,
+    now_epoch_ms: u64,
+) -> Option<StructuredQuotaHint> {
+    let val = parse_antigravity_usage_value(stdout)?;
+
+    let mut group_pairs: Vec<(String, &serde_json::Value)> = Vec::new();
+    let groups_opt = val
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("groups"))
+        .and_then(|g| g.as_array())
+        .or_else(|| val.get("data").and_then(|d| d.get("groups")).and_then(|g| g.as_array()))
+        .or_else(|| val.get("usage").and_then(|u| u.get("groups")).and_then(|g| g.as_array()))
+        .or_else(|| val.get("result").and_then(|r| r.get("groups")).and_then(|g| g.as_array()))
+        .or_else(|| val.get("groups").and_then(|g| g.as_array()));
+
+    if let Some(groups) = groups_opt {
+        for g in groups {
+            let g_label = [
+                g.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                g.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                g.get("displayName").and_then(|v| v.as_str()).unwrap_or(""),
+                g.get("display_name").and_then(|v| v.as_str()).unwrap_or(""),
+            ]
+            .join(" ");
+            if let Some(buckets) = g.get("buckets").and_then(|b| b.as_array()) {
+                for b in buckets {
+                    group_pairs.push((g_label.clone(), b));
+                }
+            }
+        }
+    } else if let Some(buckets) = val.get("buckets").and_then(|b| b.as_array()) {
+        for b in buckets {
+            group_pairs.push((String::new(), b));
+        }
+    }
+
+    if group_pairs.is_empty() {
+        return None;
+    }
+
+    let model_lower = model_id.trim().to_ascii_lowercase();
+    let preferred_family: Option<&'static str> = if [
+        "claude", "sonnet", "opus", "haiku", "gpt", "o1", "o3", "o4", "openai",
+    ]
+    .iter()
+    .any(|k| model_lower.contains(k))
+    {
+        Some("3p")
+    } else if ["gemini", "neon", "carbon", "hydrogen", "orchestrator"]
+        .iter()
+        .any(|k| model_lower.contains(k))
+    {
+        Some("gemini")
+    } else {
+        None
+    };
+
+    #[derive(Clone)]
+    struct AgyBucket {
+        bucket_id: String,
+        remaining_fraction: f64,
+        reset_at_ms: u64,
+        is_weekly: bool,
+        matches_family: bool,
+    }
+
+    let mut parsed_buckets: Vec<AgyBucket> = Vec::new();
+    for (group_label, b) in group_pairs {
+        if b.get("disabled").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let reset_val = b
+            .get("resetTime")
+            .or_else(|| b.get("reset_time"))
+            .or_else(|| b.get("resetsAt"))
+            .or_else(|| b.get("resets_at"));
+        let Some(reset_at_ms) = reset_val.and_then(|v| parse_agy_reset_timestamp_ms(v, now_epoch_ms))
+        else {
+            continue;
+        };
+
+        let remaining_fraction = b
+            .get("remainingFraction")
+            .or_else(|| b.get("remaining_fraction"))
+            .and_then(|v| v.as_f64())
+            .or_else(|| {
+                b.get("remainingPercent")
+                    .or_else(|| b.get("remaining_percent"))
+                    .and_then(|v| v.as_f64())
+                    .map(|p| p / 100.0)
+            })
+            .or_else(|| {
+                b.get("usedPercent")
+                    .or_else(|| b.get("used_percent"))
+                    .and_then(|v| v.as_f64())
+                    .map(|p| 1.0 - p / 100.0)
+            });
+        let Some(remaining_fraction) = remaining_fraction else {
+            continue;
+        };
+
+        let bucket_id = b
+            .get("bucketId")
+            .or_else(|| b.get("bucket_id"))
+            .or_else(|| b.get("id"))
+            .or_else(|| b.get("name"))
+            .or_else(|| b.get("window"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("quota")
+            .to_string();
+        let window_str = b.get("window").and_then(|v| v.as_str()).unwrap_or("");
+        let name_str = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let meta_lower = format!("{} {} {}", bucket_id, window_str, name_str).to_ascii_lowercase();
+
+        let is_weekly = meta_lower.contains("week")
+            || meta_lower.contains("7d")
+            || meta_lower.contains("604800")
+            || b.get("windowDurationMins")
+                .or_else(|| b.get("window_duration_mins"))
+                .and_then(|v| v.as_u64())
+                .is_some_and(|m| m >= 1440)
+            || parse_agy_window_seconds(window_str).is_some_and(|secs| secs >= 86_400);
+
+        let affinity_hay = format!("{} {}", group_label, bucket_id).to_ascii_lowercase();
+        let is_3p = affinity_hay.contains("3p")
+            || affinity_hay.contains("claude")
+            || affinity_hay.contains("gpt");
+        let is_gemini = affinity_hay.contains("gemini");
+        let matches_family = match preferred_family {
+            Some("3p") => is_3p,
+            Some("gemini") => is_gemini && !is_3p,
+            _ => true,
+        };
+
+        parsed_buckets.push(AgyBucket {
+            bucket_id,
+            remaining_fraction: remaining_fraction.clamp(0.0, 1.0),
+            reset_at_ms,
+            is_weekly,
+            matches_family,
+        });
+    }
+
+    if parsed_buckets.is_empty() {
+        return None;
+    }
+
+    let select_from = |cands: &[&AgyBucket]| -> Option<AgyBucket> {
+        let exhausted: Vec<&&AgyBucket> = cands
+            .iter()
+            .filter(|b| b.remaining_fraction <= 0.01)
+            .collect();
+        if !exhausted.is_empty() {
+            return exhausted
+                .into_iter()
+                .max_by_key(|b| b.reset_at_ms)
+                .map(|b| (*b).clone());
+        }
+        cands
+            .iter()
+            .filter(|b| b.remaining_fraction <= 0.10)
+            .min_by(|a, b| {
+                a.remaining_fraction
+                    .partial_cmp(&b.remaining_fraction)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.reset_at_ms.cmp(&a.reset_at_ms))
+            })
+            .map(|b| (*b).clone())
+    };
+
+    let preferred: Vec<&AgyBucket> = parsed_buckets
+        .iter()
+        .filter(|b| b.matches_family)
+        .collect();
+    let chosen = if preferred_family.is_some() && !preferred.is_empty() {
+        select_from(&preferred).or_else(|| {
+            let all: Vec<&AgyBucket> = parsed_buckets.iter().collect();
+            select_from(&all)
+        })
+    } else {
+        let all: Vec<&AgyBucket> = parsed_buckets.iter().collect();
+        select_from(&all)
+    }?;
+
+    let rem_pct = (chosen.remaining_fraction * 100.0).round() as u64;
+    Some(StructuredQuotaHint {
+        reset_at_ms: Some(chosen.reset_at_ms),
+        is_weekly_cap: chosen.is_weekly,
+        source: format!(
+            "Antigravity agy usage ({}, 剩余 {}%)",
+            chosen.bucket_id, rem_pct
+        ),
+        confirmed_quota_error: true,
+    })
+}
+
+fn probe_antigravity_quota_hint(
+    agent: &AgentProfile,
+    runtimes: &[RuntimeInfo],
+    working_dir: &Path,
+    runtimes_cfg: &RuntimeOverridesConfig,
+    now_epoch_ms: u64,
+) -> Option<StructuredQuotaHint> {
+    if let Some(ssh) = active_ssh(agent.ssh.as_ref()) {
+        let resolver = build_remote_cli_resolver(
+            &AgentProvider::Antigravity,
+            &agent.custom_command,
+            runtimes_cfg,
+        )
+        .ok()?;
+        let script = format!(
+            "{}; {}; [ -n \"$_CLI\" ] && \"$_CLI\" usage --json",
+            remote_path_bootstrap(),
+            resolver
+        );
+        let ssh_exe = resolve_local_ssh_exe();
+        let mut args = build_ssh_base_args(ssh);
+        args.push(script);
+        let stdout = run_command_stdout_with_timeout(&ssh_exe, &args, None, Duration::from_secs(8))?;
+        return parse_antigravity_usage_json(&stdout, &agent.model, now_epoch_ms);
+    }
+
+    let exe = runtimes
+        .iter()
+        .find(|r| r.provider == AgentProvider::Antigravity && r.available)
+        .and_then(|r| r.resolved_path.clone())
+        .or_else(|| resolve_cli_on_machine("agy"))?;
+    let (program, args) = wrap_windows_executable(&exe, vec!["usage".into(), "--json".into()]);
+    let stdout =
+        run_command_stdout_with_timeout(&program, &args, Some(working_dir), Duration::from_secs(5))?;
+    parse_antigravity_usage_json(&stdout, &agent.model, now_epoch_ms)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enrich_quota_hint_for_provider(
+    agent: &AgentProfile,
+    runtimes: &[RuntimeInfo],
+    working_dir: &Path,
+    runtimes_cfg: &RuntimeOverridesConfig,
+    attempt_logs: &[LogLine],
+    now_epoch_ms: u64,
+    existing_hint: Option<StructuredQuotaHint>,
+    on_log: &mut impl FnMut(&str, String),
+) -> Option<StructuredQuotaHint> {
+    if existing_hint
+        .as_ref()
+        .and_then(|h| h.reset_at_ms)
+        .is_some()
+    {
+        return existing_hint;
+    }
+    if agent.provider != AgentProvider::Antigravity {
+        return existing_hint;
+    }
+    let start = attempt_logs.len().saturating_sub(40);
+    let has_quota_signal = existing_hint
+        .as_ref()
+        .is_some_and(|h| h.confirmed_quota_error)
+        || attempt_logs[start..].iter().any(is_quota_signal_line);
+    if !has_quota_signal {
+        return existing_hint;
+    }
+    if let Some(agy_hint) =
+        probe_antigravity_quota_hint(agent, runtimes, working_dir, runtimes_cfg, now_epoch_ms)
+    {
+        if agy_hint.reset_at_ms.is_some() {
+            on_log(
+                "system",
+                format!("ℹ 已通过 {} 获取精确重置时间戳", agy_hint.source),
+            );
+            return Some(agy_hint);
+        }
+    }
+    existing_hint
 }
 
 fn collect_run_logs_since(manager: &AdeManager, run_id: &str, min_seq: u64) -> Vec<LogLine> {
@@ -3316,6 +3813,7 @@ struct AcpLocalTurnOutcome {
     exit_code: Option<i32>,
     output_lines: Vec<String>,
     guard_interrupted_reason: Option<String>,
+    quota_hint: Option<StructuredQuotaHint>,
 }
 
 fn mark_run_transport(
@@ -3566,6 +4064,7 @@ fn run_live_session_turn_with_steering(
     let final_status: AgentRunStatus;
     let final_exit_code: Option<i32>;
     let mut guard_interrupted_reason: Option<String> = None;
+    let mut quota_hint: Option<StructuredQuotaHint> = None;
 
     loop {
         let mut on_log = |stream: &str, text: String| {
@@ -3631,6 +4130,7 @@ fn run_live_session_turn_with_steering(
                     "stderr",
                     format!("✖ {} 执行异常: {}", transport_label, err),
                 );
+                quota_hint = turn.quota_hint;
                 final_status = AgentRunStatus::Failed;
                 final_exit_code = Some(1);
                 break;
@@ -3650,6 +4150,7 @@ fn run_live_session_turn_with_steering(
         exit_code: final_exit_code,
         output_lines: all_output,
         guard_interrupted_reason,
+        quota_hint,
     }
 }
 
@@ -3785,6 +4286,7 @@ fn execute_agent_run(
     loop {
         let attempt_log_start_seq = seq;
         let mut used_acp = false;
+        let mut live_quota_hint: Option<StructuredQuotaHint> = None;
         let remote_subdir = if quota_attempt == 0 {
             format!("{}/{}", remote_runs_root, run_id)
         } else {
@@ -3854,6 +4356,7 @@ fn execute_agent_run(
                 &is_acp_flag,
             );
             live_client.close(&pid_slot);
+            live_quota_hint = turn.quota_hint;
             (turn.status, turn.exit_code, turn.output_lines)
         } else {
             mark_run_transport(
@@ -3886,7 +4389,23 @@ fn execute_agent_run(
         if final_status == AgentRunStatus::Failed && !cancel_flag.load(Ordering::SeqCst) {
             let attempt_logs = collect_run_logs_since(&manager, &run_id, attempt_log_start_seq);
             let now_ts = now_ms();
-            if let Some(det) = detect_quota_exhaustion(&attempt_logs, now_ts, quota_attempt + 1) {
+            let runtimes_cfg = manager.project_config().runtimes;
+            let live_quota_hint = enrich_quota_hint_for_provider(
+                &agent,
+                &runtimes,
+                &working_dir,
+                &runtimes_cfg,
+                &attempt_logs,
+                now_ts,
+                live_quota_hint,
+                &mut |stream, text| push_agent_log(&manager, &app, &run_id, &mut seq, stream, text),
+            );
+            if let Some(det) = detect_quota_exhaustion_with_hint(
+                &attempt_logs,
+                now_ts,
+                quota_attempt + 1,
+                live_quota_hint.as_ref(),
+            ) {
                 if manager.auto_resume_on_quota() {
                     if det.exceeds_max_wait {
                         push_agent_log(
@@ -5140,6 +5659,7 @@ fn execute_supervised_loop(
             } else {
                 format!("{}/{}-q{}", remote_runs_root, current_run_id, worker_quota_attempt)
             };
+            let mut worker_quota_hint: Option<StructuredQuotaHint> = None;
             let (ws_val, we_val, wo_val) = if let Some(ssh) = &worker_remote_ssh {
                 mark_run_transport(&manager, &app, &current_run_id, "cli");
                 run_detached_remote_attempt(
@@ -5200,6 +5720,7 @@ fn execute_supervised_loop(
                     &is_acp_flag,
                 );
                 guard_interrupted_reason = turn.guard_interrupted_reason;
+                worker_quota_hint = turn.quota_hint;
                 (turn.status, turn.exit_code, turn.output_lines)
             } else {
                 mark_run_transport(
@@ -5240,9 +5761,25 @@ fn execute_supervised_loop(
                 let attempt_logs =
                     collect_run_logs_since(&manager, &current_run_id, attempt_log_start_seq);
                 let now_ts = now_ms();
-                if let Some(det) =
-                    detect_quota_exhaustion(&attempt_logs, now_ts, worker_quota_attempt + 1)
-                {
+                let runtimes_cfg = manager.project_config().runtimes;
+                let worker_quota_hint = enrich_quota_hint_for_provider(
+                    &worker,
+                    &runtimes,
+                    &working_dir,
+                    &runtimes_cfg,
+                    &attempt_logs,
+                    now_ts,
+                    worker_quota_hint,
+                    &mut |stream, text| {
+                        push_agent_log(&manager, &app, &current_run_id, &mut seq, stream, text)
+                    },
+                );
+                if let Some(det) = detect_quota_exhaustion_with_hint(
+                    &attempt_logs,
+                    now_ts,
+                    worker_quota_attempt + 1,
+                    worker_quota_hint.as_ref(),
+                ) {
                     if manager.auto_resume_on_quota() {
                         if det.exceeds_max_wait {
                             push_agent_log(
@@ -5693,6 +6230,7 @@ fn execute_supervised_loop(
         loop {
             let attempt_log_start_seq = sup_seq;
             let mut sup_guard_reason: Option<String> = None;
+            let mut sup_quota_hint: Option<StructuredQuotaHint> = None;
             let remote_subdir = if sup_quota_attempt == 0 {
                 format!("{}/{}", remote_runs_root, current_run_id)
             } else {
@@ -5752,6 +6290,7 @@ fn execute_supervised_loop(
                     &is_acp_flag,
                 );
                 sup_guard_reason = turn.guard_interrupted_reason;
+                sup_quota_hint = turn.quota_hint;
                 sup_live.close(&pid_slot);
                 (turn.status, turn.exit_code, turn.output_lines)
             } else {
@@ -5793,9 +6332,25 @@ fn execute_supervised_loop(
                 let attempt_logs =
                     collect_run_logs_since(&manager, &current_run_id, attempt_log_start_seq);
                 let now_ts = now_ms();
-                if let Some(det) =
-                    detect_quota_exhaustion(&attempt_logs, now_ts, sup_quota_attempt + 1)
-                {
+                let runtimes_cfg = manager.project_config().runtimes;
+                let sup_quota_hint = enrich_quota_hint_for_provider(
+                    &supervisor_readonly,
+                    &runtimes,
+                    &working_dir,
+                    &runtimes_cfg,
+                    &attempt_logs,
+                    now_ts,
+                    sup_quota_hint,
+                    &mut |stream, text| {
+                        push_agent_log(&manager, &app, &current_run_id, &mut sup_seq, stream, text)
+                    },
+                );
+                if let Some(det) = detect_quota_exhaustion_with_hint(
+                    &attempt_logs,
+                    now_ts,
+                    sup_quota_attempt + 1,
+                    sup_quota_hint.as_ref(),
+                ) {
                     if det.exceeds_max_wait {
                         push_agent_log(
                             &manager,
@@ -13659,5 +14214,186 @@ Host dev-linux gpu-box
         // 8. AgentRunStatus::WaitingQuota serde roundtrip & backward compatibility
         let status_json = serde_json::to_string(&AgentRunStatus::WaitingQuota).expect("ser");
         assert_eq!(status_json, "\"waiting_quota\"");
+
+        // 9. Codex "try again at 11:22 PM." error message parsing + 240-char reason budget
+        let codex_msg = "✖ Codex App Server 执行异常: You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 11:22 PM.";
+        let codex_logs = vec![mk(1, "stderr", codex_msg)];
+        let det_codex = super::detect_quota_exhaustion(&codex_logs, now_epoch_ms, 1).expect("detected");
+        assert!(det_codex.parsed_reset_time);
+        assert!(det_codex.reason.contains("11:22 PM"));
+        let codex_wait = super::parse_clock_reset_wait_ms_with_now(
+            &codex_msg.to_ascii_lowercase(),
+            now_epoch_ms,
+            23 * 3600 + 2 * 60, // 23:02:00 local -> 20m to 23:22:00 + 45s buffer
+        )
+        .expect("parsed codex clock time");
+        assert_eq!(codex_wait, 20 * 60 * 1000 + super::QUOTA_SAFETY_BUFFER_MS);
+
+        // 10. Structured quota hint precedence and fallback behaviors
+        let bare_quota_logs = vec![mk(1, "stderr", "Usage limit reached")];
+        let structured_reset = super::StructuredQuotaHint {
+            reset_at_ms: Some(now_epoch_ms + 1350 * 1000),
+            is_weekly_cap: false,
+            source: "Codex account/rateLimits/read (5h窗口, 100% 已用)".into(),
+            confirmed_quota_error: true,
+        };
+        let det_struct = super::detect_quota_exhaustion_with_hint(
+            &bare_quota_logs,
+            now_epoch_ms,
+            1,
+            Some(&structured_reset),
+        )
+        .expect("detected");
+        assert!(det_struct.parsed_reset_time);
+        assert!(!det_struct.exceeds_max_wait);
+        assert_eq!(det_struct.wait_ms, 1350 * 1000 + super::QUOTA_SAFETY_BUFFER_MS);
+
+        let weekly_hint = super::StructuredQuotaHint {
+            reset_at_ms: Some(now_epoch_ms + 86_400 * 2 * 1000),
+            is_weekly_cap: true,
+            source: "Codex account/rateLimits/read (7d窗口, 100% 已用)".into(),
+            confirmed_quota_error: true,
+        };
+        let det_wk_hint = super::detect_quota_exhaustion_with_hint(
+            &[],
+            now_epoch_ms,
+            1,
+            Some(&weekly_hint),
+        )
+        .expect("confirmed structured error triggers even without log keyword");
+        assert!(det_wk_hint.parsed_reset_time);
+        assert!(det_wk_hint.exceeds_max_wait);
+
+        let no_ts_hint = super::StructuredQuotaHint {
+            reset_at_ms: None,
+            is_weekly_cap: false,
+            source: "usageLimitExceeded".into(),
+            confirmed_quota_error: true,
+        };
+        let det_fallback_text = super::detect_quota_exhaustion_with_hint(
+            &codex_logs,
+            now_epoch_ms,
+            1,
+            Some(&no_ts_hint),
+        )
+        .expect("detected");
+        assert!(det_fallback_text.parsed_reset_time);
+        let det_fallback_backoff = super::detect_quota_exhaustion_with_hint(
+            &bare_quota_logs,
+            now_epoch_ms,
+            1,
+            Some(&no_ts_hint),
+        )
+        .expect("detected");
+        assert!(!det_fallback_backoff.parsed_reset_time);
+        assert_eq!(det_fallback_backoff.wait_ms, 10 * 60_000);
+    }
+
+    #[test]
+    fn parses_antigravity_usage_json_variants_and_selects_blocking_bucket() {
+        let now_ms = (super::days_from_civil(2026, 12, 23) * 86_400 + 15 * 3600) as u64 * 1000;
+
+        // 1. Direct { "groups": [...] } schema: gemini-5h exhausted, weekly 72% remaining
+        let direct = r#"{
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        { "bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 0.72, "resetTime": "2026-12-28T15:00:00Z" },
+                        { "bucketId": "gemini-5h", "window": "5h", "remainingFraction": 0.0, "resetTime": "2026-12-23T17:30:00Z" }
+                    ]
+                },
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        { "bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0, "resetTime": "1970-01-01T00:00:00Z" }
+                    ]
+                }
+            ]
+        }"#;
+        let hint = super::parse_antigravity_usage_json(direct, "gemini-4-neon-high", now_ms)
+            .expect("parsed gemini-5h");
+        let expected_5h = (super::days_from_civil(2026, 12, 23) * 86_400 + 17 * 3600 + 30 * 60) as u64 * 1000;
+        assert_eq!(hint.reset_at_ms, Some(expected_5h));
+        assert!(!hint.is_weekly_cap);
+        assert!(hint.confirmed_quota_error);
+        assert!(hint.source.contains("gemini-5h"));
+
+        // 2. Nested { "command": { "data": { "groups": [...] } } } with both 5h and weekly exhausted -> picks weekly
+        let nested = r#"{
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                { "id": "5-hour", "window": "18000s", "remaining_fraction": 0.0, "reset_time": "2026-12-23T16:00:00Z" },
+                                { "id": "weekly", "window": "604800s", "remaining_fraction": 0.0, "reset_time": "2026-12-27T08:00:00Z" }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }"#;
+        let hint_wk = super::parse_antigravity_usage_json(nested, "gemini-4-carbon-high", now_ms)
+            .expect("parsed weekly");
+        let expected_wk = (super::days_from_civil(2026, 12, 27) * 86_400 + 8 * 3600) as u64 * 1000;
+        assert_eq!(hint_wk.reset_at_ms, Some(expected_wk));
+        assert!(hint_wk.is_weekly_cap);
+
+        // 3. Third-party model selects 3p bucket over gemini bucket, ignores sentinel & disabled buckets
+        let multi = r#"{
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        { "bucketId": "gemini-5h", "remainingFraction": 0.0, "resetTime": "2026-12-23T16:00:00Z" }
+                    ]
+                },
+                {
+                    "displayName": "Claude and GPT models",
+                    "buckets": [
+                        { "bucketId": "3p-weekly", "remainingFraction": 0.0, "resetTime": "2026-12-30T00:00:00Z", "disabled": true },
+                        { "bucketId": "3p-5h-old", "remainingFraction": 0.0, "resetTime": "1970-01-01T00:00:00Z" },
+                        { "bucketId": "3p-5h", "remainingFraction": 0.0, "resetTime": "2026-12-23T18:15:00Z" }
+                    ]
+                }
+            ]
+        }"#;
+        let hint_3p = super::parse_antigravity_usage_json(multi, "claude-sonnet-4-5", now_ms)
+            .expect("parsed 3p-5h");
+        let expected_3p = (super::days_from_civil(2026, 12, 23) * 86_400 + 18 * 3600 + 15 * 60) as u64 * 1000;
+        assert_eq!(hint_3p.reset_at_ms, Some(expected_3p));
+        assert!(!hint_3p.is_weekly_cap);
+        assert!(hint_3p.source.contains("3p-5h"));
+
+        // 4. Plenty remaining (85%) -> None so transient RPM 429 doesn't lock onto unrelated bucket
+        let plenty = r#"{
+            "groups": [
+                {
+                    "displayName": "Gemini Models",
+                    "buckets": [
+                        { "bucketId": "gemini-5h", "remainingFraction": 0.85, "resetTime": "2026-12-23T19:00:00Z" }
+                    ]
+                }
+            ]
+        }"#;
+        assert!(super::parse_antigravity_usage_json(plenty, "gemini-4-neon-high", now_ms).is_none());
+
+        // 5. NDJSON stream-json output with banner line still parses cleanly
+        let ndjson = "Checking quota...\n{\"type\":\"init\"}\n{\"command\":{\"data\":{\"groups\":[{\"displayName\":\"Gemini Models\",\"buckets\":[{\"bucketId\":\"gemini-5h\",\"remainingFraction\":0.0,\"resetTime\":\"2026-12-23T17:30:00Z\"}]}]}}}\n{\"type\":\"result\"}\n";
+        let hint_ndjson = super::parse_antigravity_usage_json(ndjson, "gemini-4-neon-high", now_ms)
+            .expect("parsed ndjson");
+        assert_eq!(hint_ndjson.reset_at_ms, Some(expected_5h));
+
+        // 6. End-to-end with detect_quota_exhaustion_with_hint
+        let det = super::detect_quota_exhaustion_with_hint(&[], now_ms, 1, Some(&hint))
+            .expect("detected via structured hint");
+        assert!(det.parsed_reset_time);
+        assert!(!det.exceeds_max_wait);
+        assert_eq!(
+            det.wait_ms,
+            (expected_5h - now_ms) + super::QUOTA_SAFETY_BUFFER_MS
+        );
     }
 }

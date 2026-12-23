@@ -19,14 +19,14 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::acp::{
     evaluate_guard_rules, AcpPermissionDecision, AcpPermissionPolicy, AcpTurnResult,
-    AcpTurnStopKind, AnomalyTracker,
+    AcpTurnStopKind, AnomalyTracker, StructuredQuotaHint,
 };
 use crate::ade::{
     active_codex_cloud, kill_process_tree, resolve_cli_on_machine, split_shell_args,
@@ -600,6 +600,207 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn now_epoch_ms_codex() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn extract_codex_error_info(err_obj: &Value) -> Option<String> {
+    let raw = err_obj
+        .get("codexErrorInfo")
+        .or_else(|| err_obj.get("codex_error_info"))?;
+    if let Some(s) = raw.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(obj) = raw.as_object() {
+        if let Some(t) = obj.get("type").and_then(|v| v.as_str()) {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        if obj.len() == 1 {
+            if let Some(k) = obj.keys().next() {
+                let trimmed = k.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_codex_quota_error(codex_error_info: Option<&str>, message: &str) -> bool {
+    if let Some(info) = codex_error_info {
+        let info_lower = info.to_ascii_lowercase();
+        if matches!(
+            info_lower.as_str(),
+            "usagelimitexceeded"
+                | "usage_limit_exceeded"
+                | "ratelimitexceeded"
+                | "rate_limit_exceeded"
+                | "quotaexceeded"
+                | "quota_exceeded"
+        ) || info_lower.contains("usagelimit")
+            || info_lower.contains("ratelimit")
+            || info_lower.contains("usage_limit")
+            || info_lower.contains("rate_limit")
+        {
+            return true;
+        }
+    }
+    let msg_lower = message.to_ascii_lowercase();
+    const MSG_SIGNALS: &[&str] = &[
+        "usage limit",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "hit your limit",
+        "quota exceeded",
+        "429",
+    ];
+    MSG_SIGNALS.iter().any(|s| msg_lower.contains(s))
+}
+
+#[derive(Debug, Clone)]
+struct ParsedRateLimitWindow {
+    window_kind: &'static str,
+    used_percent: Option<f64>,
+    window_duration_mins: Option<u64>,
+    reset_at_ms: u64,
+}
+
+fn extract_codex_quota_hint_from_snapshot(
+    snapshot: &Value,
+    now_epoch_ms: u64,
+    confirmed_quota_error: bool,
+    source_prefix: &str,
+) -> StructuredQuotaHint {
+    let mut containers: Vec<&Value> = Vec::new();
+    if let Some(rl) = snapshot
+        .get("rateLimits")
+        .or_else(|| snapshot.get("rate_limits"))
+    {
+        containers.push(rl);
+    }
+    if let Some(by_id) = snapshot
+        .get("rateLimitsByLimitId")
+        .or_else(|| snapshot.get("rate_limits_by_limit_id"))
+        .and_then(|v| v.as_object())
+    {
+        if let Some(codex_bucket) = by_id.get("codex") {
+            containers.push(codex_bucket);
+        }
+        for (k, v) in by_id {
+            if k != "codex" {
+                containers.push(v);
+            }
+        }
+    }
+    if snapshot.get("primary").is_some() || snapshot.get("secondary").is_some() {
+        containers.push(snapshot);
+    }
+
+    let mut windows: Vec<ParsedRateLimitWindow> = Vec::new();
+    for container in containers {
+        for kind in ["primary", "secondary"] {
+            let Some(w) = container.get(kind).and_then(|v| v.as_object()) else {
+                continue;
+            };
+            let resets_at_raw = w
+                .get("resetsAt")
+                .or_else(|| w.get("resets_at"))
+                .and_then(|v| v.as_u64().or_else(|| v.as_i64().filter(|&n| n > 0).map(|n| n as u64)));
+            let Some(raw_ts) = resets_at_raw else {
+                continue;
+            };
+            let reset_at_ms = if raw_ts < 100_000_000_000 {
+                raw_ts.saturating_mul(1000)
+            } else {
+                raw_ts
+            };
+            if reset_at_ms <= now_epoch_ms {
+                continue;
+            }
+            let used_percent = w
+                .get("usedPercent")
+                .or_else(|| w.get("used_percent"))
+                .and_then(|v| v.as_f64());
+            let window_duration_mins = w
+                .get("windowDurationMins")
+                .or_else(|| w.get("window_duration_mins"))
+                .and_then(|v| v.as_u64());
+
+            let dup = windows.iter().any(|existing| {
+                existing.reset_at_ms == reset_at_ms
+                    && existing.window_duration_mins == window_duration_mins
+            });
+            if !dup {
+                windows.push(ParsedRateLimitWindow {
+                    window_kind: kind,
+                    used_percent,
+                    window_duration_mins,
+                    reset_at_ms,
+                });
+            }
+        }
+    }
+
+    let exhausted: Vec<&ParsedRateLimitWindow> = windows
+        .iter()
+        .filter(|w| w.used_percent.is_some_and(|p| p >= 99.0))
+        .collect();
+    let selected: Option<&ParsedRateLimitWindow> = if !exhausted.is_empty() {
+        exhausted.into_iter().max_by_key(|w| w.reset_at_ms)
+    } else {
+        windows
+            .iter()
+            .filter(|w| w.used_percent.is_some_and(|p| p >= 90.0))
+            .max_by(|a, b| {
+                let pa = a.used_percent.unwrap_or(0.0);
+                let pb = b.used_percent.unwrap_or(0.0);
+                pa.partial_cmp(&pb)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.reset_at_ms.cmp(&b.reset_at_ms))
+            })
+    };
+
+    let Some(win) = selected else {
+        return StructuredQuotaHint {
+            reset_at_ms: None,
+            is_weekly_cap: false,
+            source: source_prefix.to_string(),
+            confirmed_quota_error,
+        };
+    };
+
+    let is_weekly_cap = win.window_duration_mins.is_some_and(|m| m >= 1440)
+        || (win.window_duration_mins.is_none()
+            && win.window_kind == "secondary"
+            && win.reset_at_ms.saturating_sub(now_epoch_ms) > 6 * 3600 * 1000);
+    let mins_label = match win.window_duration_mins {
+        Some(m) if m >= 1440 && m % 1440 == 0 => format!("{}d", m / 1440),
+        Some(m) if m >= 60 && m % 60 == 0 => format!("{}h", m / 60),
+        Some(m) => format!("{}m", m),
+        None => win.window_kind.to_string(),
+    };
+    let pct_round = win.used_percent.unwrap_or(0.0).round() as u64;
+    let source = format!("{} ({}窗口, {}% 已用)", source_prefix, mins_label, pct_round);
+
+    StructuredQuotaHint {
+        reset_at_ms: Some(win.reset_at_ms),
+        is_weekly_cap,
+        source,
+        confirmed_quota_error,
+    }
+}
+
 /// Persistent bidirectional client for OpenAI's official `codex app-server --stdio`.
 pub struct CodexAppServerClient {
     child: Child,
@@ -613,6 +814,7 @@ pub struct CodexAppServerClient {
     desired_model: String,
     desired_effort: Option<String>,
     working_dir: std::path::PathBuf,
+    last_rate_limits: Option<Value>,
     closed: bool,
 }
 
@@ -703,6 +905,7 @@ impl CodexAppServerClient {
             desired_model: desired_model.trim().to_string(),
             desired_effort: spec.desired_effort.clone(),
             working_dir: working_dir.to_path_buf(),
+            last_rate_limits: None,
             closed: false,
         };
 
@@ -852,7 +1055,28 @@ impl CodexAppServerClient {
             "id": id,
             "params": params
         }))?;
+        self.wait_for_response(id, method, timeout)
+    }
 
+    fn send_request_no_params_and_wait(
+        &self,
+        method: &str,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let id = self.alloc_id();
+        self.write_json(&json!({
+            "method": method,
+            "id": id
+        }))?;
+        self.wait_for_response(id, method, timeout)
+    }
+
+    fn wait_for_response(
+        &self,
+        id: i64,
+        method: &str,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -881,6 +1105,75 @@ impl CodexAppServerClient {
             }
         }
         Err(format!("等待 {} 响应超时", method))
+    }
+
+    fn read_rate_limits_snapshot(&mut self, timeout: Duration) -> Result<Value, String> {
+        let res = match self.send_request_and_wait("account/rateLimits/read", json!({}), timeout) {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                let lower = err.to_ascii_lowercase();
+                if lower.contains("invalid params")
+                    || lower.contains("expected null")
+                    || lower.contains("expected unit")
+                {
+                    self.send_request_no_params_and_wait("account/rateLimits/read", timeout)
+                } else {
+                    Err(err)
+                }
+            }
+        };
+        if let Ok(ref val) = res {
+            self.last_rate_limits = Some(val.clone());
+        }
+        res
+    }
+
+    fn build_quota_hint_on_failure<F>(
+        &mut self,
+        codex_error_info: Option<&str>,
+        emsg: &str,
+        on_log: &mut F,
+    ) -> Option<StructuredQuotaHint>
+    where
+        F: FnMut(&str, String),
+    {
+        if !is_codex_quota_error(codex_error_info, emsg) {
+            return None;
+        }
+        let confirmed = codex_error_info.is_some_and(|info| is_codex_quota_error(Some(info), ""));
+        let now_ms = now_epoch_ms_codex();
+        let hint = match self.read_rate_limits_snapshot(Duration::from_secs(4)) {
+            Ok(snap) => extract_codex_quota_hint_from_snapshot(
+                &snap,
+                now_ms,
+                confirmed,
+                "Codex account/rateLimits/read",
+            ),
+            Err(_) => {
+                if let Some(ref cached) = self.last_rate_limits {
+                    extract_codex_quota_hint_from_snapshot(
+                        cached,
+                        now_ms,
+                        confirmed,
+                        "Codex account/rateLimits/updated 缓存",
+                    )
+                } else {
+                    StructuredQuotaHint {
+                        reset_at_ms: None,
+                        is_weekly_cap: false,
+                        source: codex_error_info.unwrap_or("Codex 限流").to_string(),
+                        confirmed_quota_error: confirmed,
+                    }
+                }
+            }
+        };
+        if hint.reset_at_ms.is_some() {
+            on_log(
+                "system",
+                format!("ℹ 已通过 {} 获取精确重置时间戳", hint.source),
+            );
+        }
+        Some(hint)
     }
 
     fn send_interrupt(&self, turn_id: &str) {
@@ -964,6 +1257,7 @@ impl CodexAppServerClient {
                 stdout_lines: Vec::new(),
                 denied_permissions: 0,
                 steer_message: None,
+                quota_hint: None,
             };
         }
 
@@ -974,6 +1268,7 @@ impl CodexAppServerClient {
         let mut file_change_paths_by_item: HashMap<String, Vec<String>> = HashMap::new();
         let mut anomaly = AnomalyTracker::default();
         let mut denied_permissions: u32 = 0;
+        let mut last_codex_error_info: Option<String> = None;
 
         let mut interrupt_sent = false;
         let mut interrupt_reason: Option<String> = None;
@@ -1006,6 +1301,7 @@ impl CodexAppServerClient {
                         stdout_lines,
                         denied_permissions,
                         steer_message: None,
+                        quota_hint: None,
                     };
                 }
             }
@@ -1073,6 +1369,7 @@ impl CodexAppServerClient {
                         stdout_lines,
                         denied_permissions,
                         steer_message: None,
+                        quota_hint: None,
                     };
                 }
             }
@@ -1095,6 +1392,7 @@ impl CodexAppServerClient {
                         stdout_lines,
                         denied_permissions,
                         steer_message: None,
+                        quota_hint: None,
                     };
                 }
                 Ok(IncomingRpc::Message(msg)) => {
@@ -1106,12 +1404,20 @@ impl CodexAppServerClient {
                                 .and_then(|v| v.as_str())
                                 .map(str::to_string)
                                 .unwrap_or_else(|| err.to_string());
+                            let err_info = extract_codex_error_info(err)
+                                .or_else(|| last_codex_error_info.clone());
                             flush_delta(&mut delta_buf, &mut stdout_lines, on_log);
+                            let quota_hint = self.build_quota_hint_on_failure(
+                                err_info.as_deref(),
+                                &emsg,
+                                on_log,
+                            );
                             return AcpTurnResult {
                                 stop_kind: AcpTurnStopKind::Failed(format!("turn/start 失败: {}", emsg)),
                                 stdout_lines,
                                 denied_permissions,
                                 steer_message: None,
+                                quota_hint,
                             };
                         }
                         if let Some(tid) = msg
@@ -1367,11 +1673,17 @@ impl CodexAppServerClient {
                                 }
                             }
                         }
+                        "account/rateLimits/updated" => {
+                            self.last_rate_limits = Some(params.clone());
+                        }
                         "error" => {
                             let will_retry = params
                                 .get("willRetry")
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false);
+                            if let Some(info) = params.get("error").and_then(extract_codex_error_info) {
+                                last_codex_error_info = Some(info);
+                            }
                             let emsg = params
                                 .get("error")
                                 .and_then(|e| e.get("message"))
@@ -1388,6 +1700,7 @@ impl CodexAppServerClient {
                                 .get("status")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("completed");
+                            let mut quota_hint: Option<StructuredQuotaHint> = None;
                             let stop_kind = if let Some(reason) = interrupt_reason {
                                 AcpTurnStopKind::GuardInterrupted(reason)
                             } else if cancel_flag.load(Ordering::SeqCst) || status == "interrupted" {
@@ -1398,6 +1711,15 @@ impl CodexAppServerClient {
                                     .and_then(|e| e.get("message"))
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("Codex Turn 执行失败");
+                                let err_info = turn
+                                    .get("error")
+                                    .and_then(extract_codex_error_info)
+                                    .or_else(|| last_codex_error_info.clone());
+                                quota_hint = self.build_quota_hint_on_failure(
+                                    err_info.as_deref(),
+                                    emsg,
+                                    on_log,
+                                );
                                 AcpTurnStopKind::Failed(emsg.to_string())
                             } else {
                                 AcpTurnStopKind::EndTurn
@@ -1407,6 +1729,7 @@ impl CodexAppServerClient {
                                 stdout_lines,
                                 denied_permissions,
                                 steer_message: None,
+                                quota_hint,
                             };
                         }
                         _ => {}
@@ -1420,6 +1743,7 @@ impl CodexAppServerClient {
                         stdout_lines,
                         denied_permissions,
                         steer_message: None,
+                        quota_hint: None,
                     };
                 }
             }
@@ -2090,5 +2414,150 @@ mod tests {
             assert!(!e.name.is_empty());
             eprintln!("Discovered Codex Cloud env: {} -> {} ({:?})", e.name, e.id, e.repositories);
         }
+    }
+
+    #[test]
+    fn extracts_codex_error_info_and_detects_quota_errors() {
+        assert_eq!(
+            extract_codex_error_info(&json!({ "codexErrorInfo": "usageLimitExceeded" })).as_deref(),
+            Some("usageLimitExceeded")
+        );
+        assert_eq!(
+            extract_codex_error_info(&json!({ "codexErrorInfo": { "type": "rateLimitExceeded" } })).as_deref(),
+            Some("rateLimitExceeded")
+        );
+        assert_eq!(
+            extract_codex_error_info(&json!({ "codex_error_info": { "usageLimitExceeded": {} } })).as_deref(),
+            Some("usageLimitExceeded")
+        );
+        assert_eq!(extract_codex_error_info(&json!({ "message": "oops" })), None);
+
+        assert!(is_codex_quota_error(Some("usageLimitExceeded"), "something failed"));
+        assert!(is_codex_quota_error(Some("rateLimitExceeded"), ""));
+        assert!(is_codex_quota_error(None, "You've hit your usage limit."));
+        assert!(!is_codex_quota_error(Some("networkTimeout"), "connection reset by peer"));
+    }
+
+    #[test]
+    fn extracts_codex_quota_hint_from_rate_limit_snapshots() {
+        let now_secs: u64 = 1_800_000_000;
+        let now_ms: u64 = now_secs * 1000;
+
+        // 1. Primary 5-hour window exhausted (Unix seconds) -> exact reset ms, not weekly
+        let primary_snap = json!({
+            "rateLimits": {
+                "limitId": "codex",
+                "primary": {
+                    "usedPercent": 100,
+                    "windowDurationMins": 300,
+                    "resetsAt": now_secs + 1200
+                },
+                "secondary": {
+                    "usedPercent": 42,
+                    "windowDurationMins": 10080,
+                    "resetsAt": now_secs + 86_400 * 3
+                }
+            }
+        });
+        let hint = extract_codex_quota_hint_from_snapshot(
+            &primary_snap,
+            now_ms,
+            true,
+            "Codex account/rateLimits/read",
+        );
+        assert_eq!(hint.reset_at_ms, Some((now_secs + 1200) * 1000));
+        assert!(!hint.is_weekly_cap);
+        assert!(hint.confirmed_quota_error);
+        assert!(hint.source.contains("5h窗口"));
+        assert!(hint.source.contains("100%"));
+
+        // 2. Both primary and secondary weekly exhausted -> picks weekly (later resetsAt)
+        let both_snap = json!({
+            "rateLimits": {
+                "primary": {
+                    "usedPercent": 100,
+                    "windowDurationMins": 300,
+                    "resetsAt": now_secs + 1200
+                },
+                "secondary": {
+                    "usedPercent": 100,
+                    "windowDurationMins": 10080,
+                    "resetsAt": now_secs + 86_400 * 3
+                }
+            }
+        });
+        let hint_both = extract_codex_quota_hint_from_snapshot(
+            &both_snap,
+            now_ms,
+            true,
+            "Codex account/rateLimits/read",
+        );
+        assert_eq!(hint_both.reset_at_ms, Some((now_secs + 86_400 * 3) * 1000));
+        assert!(hint_both.is_weekly_cap);
+
+        // 3. rateLimitsByLimitId.codex at 98% (cache lag) -> still picked
+        let lag_snap = json!({
+            "rateLimitsByLimitId": {
+                "codex": {
+                    "primary": {
+                        "usedPercent": 98,
+                        "windowDurationMins": 300,
+                        "resetsAt": now_secs + 900
+                    }
+                }
+            }
+        });
+        let hint_lag = extract_codex_quota_hint_from_snapshot(
+            &lag_snap,
+            now_ms,
+            true,
+            "Codex account/rateLimits/updated 缓存",
+        );
+        assert_eq!(hint_lag.reset_at_ms, Some((now_secs + 900) * 1000));
+        assert!(!hint_lag.is_weekly_cap);
+
+        // 4. Stale snapshot (20% used) -> reset_at_ms is None so text fallback runs
+        let stale_snap = json!({
+            "rateLimits": {
+                "primary": {
+                    "usedPercent": 20,
+                    "windowDurationMins": 300,
+                    "resetsAt": now_secs + 3600
+                }
+            }
+        });
+        let hint_stale = extract_codex_quota_hint_from_snapshot(
+            &stale_snap,
+            now_ms,
+            true,
+            "Codex account/rateLimits/read",
+        );
+        assert_eq!(hint_stale.reset_at_ms, None);
+        assert!(!hint_stale.is_weekly_cap);
+        assert!(hint_stale.confirmed_quota_error);
+
+        // 5. Millisecond resetsAt timestamp supported; past timestamp ignored
+        let ms_and_past = json!({
+            "rateLimits": {
+                "primary": {
+                    "usedPercent": 100,
+                    "windowDurationMins": 300,
+                    "resetsAt": now_secs - 60
+                },
+                "secondary": {
+                    "usedPercent": 100,
+                    "windowDurationMins": 300,
+                    "resetsAt": now_ms + 600_000
+                }
+            }
+        });
+        let hint_ms = extract_codex_quota_hint_from_snapshot(
+            &ms_and_past,
+            now_ms,
+            true,
+            "Codex account/rateLimits/read",
+        );
+        assert_eq!(hint_ms.reset_at_ms, Some(now_ms + 600_000));
+        assert!(!hint_ms.is_weekly_cap);
     }
 }
