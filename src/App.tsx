@@ -1,0 +1,659 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, X } from "lucide-react";
+import { adeApi } from "./api/ade";
+import { workbenchApi } from "./api/tauri";
+import { AgentsView } from "./components/ade/AgentsView";
+import { BoardView } from "./components/ade/BoardView";
+import { QuickActions } from "./components/QuickActions";
+import { SettingsModal } from "./components/SettingsModal";
+import { SpaceRail } from "./components/SpaceRail";
+import { SvnConflictBanner } from "./components/SvnConflictBanner";
+import { TaskCatalog } from "./components/TaskCatalog";
+import { TerminalPanel } from "./components/TerminalPanel";
+import { TopBar } from "./components/TopBar";
+import type {
+  AddCommentRequest,
+  AdeSnapshot,
+  AdeStreamEvent,
+  AppSpace,
+  CreateIssueRequest,
+  IssueStatus,
+  SaveAgentRequest,
+  TaskCatalogResponse,
+  TaskRunSummary,
+  TaskStreamEvent,
+  UpdateIssueRequest,
+  WorkspaceConfig,
+  WorkspaceSnapshot,
+} from "./types";
+
+const MAX_CLIENT_LOGS = 5000;
+
+const EMPTY_ADE: AdeSnapshot = {
+  issues: [],
+  agents: [],
+  runtimes: [],
+  runs: [],
+  handoffs: {},
+  autoUpdateRuntimes: true,
+  runtimeUpdates: [],
+  sessions: [],
+};
+
+export function App() {
+  const [activeSpace, setActiveSpace] = useState<AppSpace>("board");
+  const activeSpaceRef = useRef<AppSpace>(activeSpace);
+  activeSpaceRef.current = activeSpace;
+  const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
+  const [catalog, setCatalog] = useState<TaskCatalogResponse>({
+    tasks: [],
+    discoveredBats: [],
+  });
+  const [runs, setRuns] = useState<TaskRunSummary[]>([]);
+  const runsRef = useRef<TaskRunSummary[]>([]);
+  runsRef.current = runs;
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [compileBeforeLaunch, setCompileBeforeLaunch] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("aide.compileBeforeLaunch") === "true";
+    } catch {
+      return false;
+    }
+  });
+
+  const toggleCompileBeforeLaunch = useCallback(() => {
+    setCompileBeforeLaunch((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("aide.compileBeforeLaunch", String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
+  const [ade, setAde] = useState<AdeSnapshot>(EMPTY_ADE);
+  const [selectedIssueId, setSelectedIssueId] = useState<string | null>(null);
+
+  const [refreshing, setRefreshing] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [failedTaskNotice, setFailedTaskNotice] = useState<{
+    runId: string;
+    taskName: string;
+  } | null>(null);
+  const [svnBannerDismissed, setSvnBannerDismissed] = useState(false);
+  const prevConflictKeyRef = useRef<string>("");
+  const startupAutoUpdateTriggeredRef = useRef(false);
+
+  const refreshWorkspace = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      const [ws, cat, adeSnap] = await Promise.all([
+        workbenchApi.getWorkspaceSnapshot(),
+        workbenchApi.listTasks(),
+        adeApi.getSnapshot(),
+      ]);
+      setSnapshot(ws);
+      setCatalog(cat);
+      setAde(adeSnap);
+      return adeSnap;
+    } catch (err) {
+      setErrorBanner(String(err));
+      return null;
+    } finally {
+      setRefreshing(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (snapshot?.projectConfig?.appTitle) {
+      document.title = `${snapshot.projectConfig.appTitle} · Agent Development Environment`;
+    }
+  }, [snapshot?.projectConfig?.appTitle]);
+
+  useEffect(() => {
+    let unlistenTask: (() => void) | undefined;
+    let unlistenAde: (() => void) | undefined;
+
+    const init = async () => {
+      const initialAde = await refreshWorkspace();
+      try {
+        const existingRuns = await workbenchApi.getTaskRuns();
+        setRuns(existingRuns);
+        if (existingRuns.length > 0) {
+          setSelectedRunId(existingRuns[0].runId);
+        }
+      } catch {
+        // ignore initial run list error
+      }
+
+      unlistenTask = await workbenchApi.subscribeTaskEvents((evt: TaskStreamEvent) => {
+        setRuns((prev) => applyStreamEvent(prev, evt));
+
+        if (evt.type === "runStarted") {
+          setSelectedRunId(evt.run.runId);
+          setFailedTaskNotice((prev) =>
+            prev?.runId === evt.run.runId ? null : prev,
+          );
+        } else if (evt.type === "runFinished") {
+          const finishedRun = runsRef.current.find(
+            (r) => r.runId === evt.runId,
+          );
+          const finishedTaskId = finishedRun?.taskId;
+          if (
+            evt.status === "failed" &&
+            activeSpaceRef.current !== "workbench"
+          ) {
+            setFailedTaskNotice({
+              runId: evt.runId,
+              taskName: finishedRun?.taskName ?? finishedTaskId ?? "任务",
+            });
+          }
+          const isSvnTask =
+            finishedTaskId === "svn-update" ||
+            finishedTaskId === "sync-all" ||
+            finishedTaskId === "pipeline-full" ||
+            finishedTaskId === "svn-cleanup";
+          setTimeout(() => {
+            void workbenchApi
+              .getWorkspaceSnapshot()
+              .then((next) => {
+                setSnapshot(next);
+                if (isSvnTask && (next.svn.conflicts?.length ?? 0) > 0) {
+                  setSvnBannerDismissed(false);
+                }
+              })
+              .catch(() => {});
+          }, 300);
+        }
+      });
+
+      unlistenAde = await adeApi.subscribeAdeEvents((evt: AdeStreamEvent) => {
+        setAde((prev) => applyAdeEvent(prev, evt));
+        if (evt.type === "runFinished") {
+          setTimeout(() => {
+            void workbenchApi
+              .getWorkspaceSnapshot()
+              .then(setSnapshot)
+              .catch(() => {});
+          }, 400);
+        }
+      });
+
+      // Automatically check & update installed Agent CLIs once every time the app opens
+      if (
+        !startupAutoUpdateTriggeredRef.current &&
+        (initialAde?.autoUpdateRuntimes ?? true)
+      ) {
+        startupAutoUpdateTriggeredRef.current = true;
+        void adeApi
+          .checkAndUpdateRuntimes({ autoUpdate: true })
+          .catch(() => {});
+      }
+    };
+
+    void init();
+    return () => {
+      unlistenTask?.();
+      unlistenAde?.();
+    };
+  }, [refreshWorkspace]);
+
+  const activeTaskRuns = useMemo(
+    () => runs.filter((r) => r.status === "running"),
+    [runs],
+  );
+
+  const activeAgentRuns = useMemo(
+    () => ade.runs.filter((r) => r.status === "running"),
+    [ade.runs],
+  );
+
+  const onlineRuntimeCount = useMemo(
+    () => ade.runtimes.filter((r) => r.available).length,
+    [ade.runtimes],
+  );
+
+  const svnConflicts = snapshot?.svn.conflicts ?? [];
+  const svnConflictKey = useMemo(
+    () => svnConflicts.map((c) => `${c.kind}:${c.path}`).join("\n"),
+    [svnConflicts],
+  );
+
+  useEffect(() => {
+    if (svnConflictKey && svnConflictKey !== prevConflictKeyRef.current) {
+      setSvnBannerDismissed(false);
+    }
+    prevConflictKeyRef.current = svnConflictKey;
+  }, [svnConflictKey]);
+
+  // ---------- Workbench Handlers ----------
+
+  const handleRunTask = useCallback(
+    async (taskId: string, params: Record<string, string> = {}) => {
+      setErrorBanner(null);
+      try {
+        const started = await workbenchApi.runTask({ taskId, params });
+        setSelectedRunId(started.runId);
+        setRuns((prev) =>
+          prev.some((r) => r.runId === started.runId) ? prev : [started, ...prev],
+        );
+      } catch (err) {
+        setErrorBanner(String(err));
+      }
+    },
+    [],
+  );
+
+  const handleCancelRun = useCallback(async (runId: string) => {
+    try {
+      await workbenchApi.cancelTask(runId);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  }, []);
+
+  const handleClearFinished = useCallback(() => {
+    setRuns((prev) => {
+      const remaining = prev.filter((r) => r.status === "running");
+      if (selectedRunId && !remaining.some((r) => r.runId === selectedRunId)) {
+        setSelectedRunId(remaining[0]?.runId ?? null);
+      }
+      return remaining;
+    });
+  }, [selectedRunId]);
+
+  const handleSaveConfig = useCallback(async (config: WorkspaceConfig) => {
+    const next = await workbenchApi.updateWorkspaceConfig(config);
+    setSnapshot(next);
+    const nextCatalog = await workbenchApi.listTasks();
+    setCatalog(nextCatalog);
+  }, []);
+
+  const handleOpenFolder = useCallback(async (path: string) => {
+    try {
+      await workbenchApi.openPath(path);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  }, []);
+
+  // ---------- ADE Handlers ----------
+
+  const handleCreateIssue = useCallback(async (req: CreateIssueRequest) => {
+    setErrorBanner(null);
+    try {
+      const created = await adeApi.createIssue(req);
+      setSelectedIssueId(created.id);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  }, []);
+
+  const handleUpdateIssue = useCallback(async (req: UpdateIssueRequest) => {
+    setErrorBanner(null);
+    try {
+      await adeApi.updateIssue(req);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  }, []);
+
+  const handleArchiveStatusIssues = useCallback(async (status: IssueStatus) => {
+    setErrorBanner(null);
+    try {
+      await adeApi.archiveStatusIssues(status);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  }, []);
+
+  const handleDeleteIssue = useCallback(async (issueId: string) => {
+    setErrorBanner(null);
+    try {
+      await adeApi.deleteIssue(issueId);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  }, []);
+
+  const handleAddComment = useCallback(async (req: AddCommentRequest) => {
+    setErrorBanner(null);
+    try {
+      await adeApi.addComment(req);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  }, []);
+
+  const handleDispatchAgent = useCallback(
+    async (
+      issueId: string,
+      agentId?: string | null,
+      promptNote?: string | null,
+      freshSession?: boolean,
+    ) => {
+      setErrorBanner(null);
+      try {
+        await adeApi.dispatchAgent({
+          issueId,
+          agentId: agentId ?? null,
+          promptNote: promptNote ?? null,
+          trigger: "manual",
+          freshSession: Boolean(freshSession),
+        });
+      } catch (err) {
+        setErrorBanner(String(err));
+      }
+    },
+    [],
+  );
+
+  const handleCancelAgentRun = useCallback(async (runId: string) => {
+    setErrorBanner(null);
+    try {
+      await adeApi.cancelAgentRun(runId);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  }, []);
+
+  const handleSaveAgent = useCallback(async (req: SaveAgentRequest) => {
+    setErrorBanner(null);
+    try {
+      await adeApi.saveAgent(req);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  }, []);
+
+  const handleDeleteAgent = useCallback(async (agentId: string) => {
+    setErrorBanner(null);
+    try {
+      await adeApi.deleteAgent(agentId);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  }, []);
+
+  const handleSetHandoffs = useCallback(
+    async (handoffs: Partial<Record<IssueStatus, string>>) => {
+      setErrorBanner(null);
+      try {
+        await adeApi.setHandoffs(handoffs);
+      } catch (err) {
+        setErrorBanner(String(err));
+      }
+    },
+    [],
+  );
+
+  const handleJumpToIssue = useCallback((issueId: string) => {
+    setSelectedIssueId(issueId);
+    setActiveSpace("board");
+  }, []);
+
+  const handleInspectTaskRun = useCallback((runId: string) => {
+    setSelectedRunId(runId);
+    setFailedTaskNotice(null);
+    setActiveSpace("workbench");
+  }, []);
+
+  return (
+    <div className="flex h-screen flex-col bg-zinc-950 text-zinc-100">
+      <TopBar
+        snapshot={snapshot}
+        refreshing={refreshing}
+        activeTaskRuns={activeTaskRuns}
+        activeAgentRuns={activeAgentRuns}
+        onlineRuntimeCount={onlineRuntimeCount}
+        runtimeUpdates={ade.runtimeUpdates}
+        compileBeforeLaunch={compileBeforeLaunch}
+        onToggleCompileBeforeLaunch={toggleCompileBeforeLaunch}
+        onRunTask={(id, p) => void handleRunTask(id, p)}
+        onCancelTaskRun={(id) => void handleCancelRun(id)}
+        onInspectTaskRun={handleInspectTaskRun}
+        onRefresh={() => void refreshWorkspace()}
+        onOpenFolder={(p) => void handleOpenFolder(p)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onJumpToActiveAgentRun={handleJumpToIssue}
+        onOpenAgents={() => setActiveSpace("agents")}
+        onToggleSvnConflicts={() => setSvnBannerDismissed((v) => !v)}
+      />
+
+      {snapshot && svnConflicts.length > 0 && !svnBannerDismissed && (
+        <SvnConflictBanner
+          projectRoot={snapshot.projectRoot}
+          conflicts={svnConflicts}
+          refreshing={refreshing}
+          onRefresh={() => void refreshWorkspace()}
+          onOpenPath={(fullPath) => void handleOpenFolder(fullPath)}
+          onDismiss={() => setSvnBannerDismissed(true)}
+        />
+      )}
+
+      {failedTaskNotice && activeSpace !== "workbench" && (
+        <div className="flex items-center justify-between border-b border-rose-500/30 bg-rose-500/10 px-4 py-2 text-xs text-rose-200">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+            <span>任务「{failedTaskNotice.taskName}」执行失败</span>
+            <button
+              onClick={() => handleInspectTaskRun(failedTaskNotice.runId)}
+              className="rounded bg-rose-500/20 px-2 py-0.5 text-[11px] font-medium text-rose-100 ring-1 ring-rose-500/40 transition hover:bg-rose-500/30"
+            >
+              查看日志
+            </button>
+          </div>
+          <button
+            onClick={() => setFailedTaskNotice(null)}
+            className="rounded p-0.5 text-rose-300 hover:bg-rose-500/20"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {errorBanner && (
+        <div className="flex items-center justify-between border-b border-rose-500/30 bg-rose-500/10 px-4 py-2 text-xs text-rose-200">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" />
+            <span>{errorBanner}</span>
+          </div>
+          <button
+            onClick={() => setErrorBanner(null)}
+            className="rounded p-0.5 text-rose-300 hover:bg-rose-500/20"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Main ADE Frame: Left Space Rail + Active Workspace */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <SpaceRail
+          activeSpace={activeSpace}
+          onSelectSpace={setActiveSpace}
+          activeAgentRunCount={activeAgentRuns.length}
+          activeTaskRunCount={activeTaskRuns.length}
+          onlineRuntimeCount={onlineRuntimeCount}
+          onOpenSettings={() => setSettingsOpen(true)}
+        />
+
+        {activeSpace === "board" && (
+          <BoardView
+            ade={ade}
+            projectConfig={snapshot?.projectConfig ?? null}
+            selectedIssueId={selectedIssueId}
+            onSelectIssue={setSelectedIssueId}
+            onCreateIssue={handleCreateIssue}
+            onUpdateIssue={handleUpdateIssue}
+            onArchiveStatusIssues={handleArchiveStatusIssues}
+            onDeleteIssue={handleDeleteIssue}
+            onAddComment={handleAddComment}
+            onDispatchAgent={handleDispatchAgent}
+            onCancelRun={handleCancelAgentRun}
+          />
+        )}
+
+        {activeSpace === "agents" && (
+          <AgentsView
+            ade={ade}
+            refreshing={refreshing}
+            onRefresh={() => void refreshWorkspace()}
+            onSaveAgent={handleSaveAgent}
+            onDeleteAgent={handleDeleteAgent}
+            onSetHandoffs={handleSetHandoffs}
+            onOpenIssue={handleJumpToIssue}
+          />
+        )}
+
+        {activeSpace === "workbench" && (
+          <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[620px_minmax(0,1fr)] xl:grid-cols-[700px_minmax(0,1fr)]">
+            <main className="flex min-h-0 flex-col gap-5 overflow-hidden p-4">
+              <QuickActions
+                snapshot={snapshot}
+                activeRuns={activeTaskRuns}
+                compileBeforeLaunch={compileBeforeLaunch}
+                onToggleCompileBeforeLaunch={toggleCompileBeforeLaunch}
+                onRunTask={(id, p) => void handleRunTask(id, p)}
+                onCancelRun={(id) => void handleCancelRun(id)}
+                onShowSvnConflicts={() => setSvnBannerDismissed(false)}
+              />
+
+              <TaskCatalog
+                tasks={catalog.tasks}
+                discoveredBats={catalog.discoveredBats}
+                activeRuns={activeTaskRuns}
+                onRunTask={(id, p) => void handleRunTask(id, p)}
+                onCancelRun={(id) => void handleCancelRun(id)}
+              />
+            </main>
+
+            <div className="min-h-0 overflow-hidden">
+              <TerminalPanel
+                runs={runs}
+                selectedRunId={selectedRunId}
+                onSelectRun={setSelectedRunId}
+                onCancelRun={(id) => void handleCancelRun(id)}
+                onClearFinished={handleClearFinished}
+              />
+            </div>
+          </div>
+        )}
+      </div>
+
+      {settingsOpen && snapshot && (
+        <SettingsModal
+          snapshot={snapshot}
+          onClose={() => setSettingsOpen(false)}
+          onSave={handleSaveConfig}
+        />
+      )}
+    </div>
+  );
+}
+
+function applyStreamEvent(
+  runs: TaskRunSummary[],
+  evt: TaskStreamEvent,
+): TaskRunSummary[] {
+  switch (evt.type) {
+    case "runStarted": {
+      if (runs.some((r) => r.runId === evt.run.runId)) {
+        return runs;
+      }
+      return [evt.run, ...runs].slice(0, 30);
+    }
+    case "stepChanged": {
+      return runs.map((r) =>
+        r.runId === evt.runId
+          ? {
+              ...r,
+              currentStep: evt.stepIndex,
+              totalSteps: evt.totalSteps,
+              currentStepLabel: evt.label,
+            }
+          : r,
+      );
+    }
+    case "logAppended": {
+      return runs.map((r) => {
+        if (r.runId !== evt.runId) return r;
+        const nextLogs =
+          r.logs.length >= MAX_CLIENT_LOGS
+            ? [...r.logs.slice(r.logs.length - MAX_CLIENT_LOGS + 1), evt.line]
+            : [...r.logs, evt.line];
+        return { ...r, logs: nextLogs };
+      });
+    }
+    case "runFinished": {
+      return runs.map((r) =>
+        r.runId === evt.runId
+          ? {
+              ...r,
+              status: evt.status,
+              exitCode: evt.exitCode,
+              endedAtMs: evt.endedAtMs,
+            }
+          : r,
+      );
+    }
+  }
+}
+
+function applyAdeEvent(prev: AdeSnapshot, evt: AdeStreamEvent): AdeSnapshot {
+  switch (evt.type) {
+    case "snapshotUpdated":
+      return evt.snapshot;
+    case "runStarted": {
+      if (prev.runs.some((r) => r.runId === evt.run.runId)) {
+        return prev;
+      }
+      return {
+        ...prev,
+        runs: [evt.run, ...prev.runs].slice(0, 60),
+      };
+    }
+    case "runLogAppended": {
+      return {
+        ...prev,
+        runs: prev.runs.map((r) => {
+          if (r.runId !== evt.runId) return r;
+          const nextLogs =
+            r.logs.length >= 3000
+              ? [...r.logs.slice(r.logs.length - 2999), evt.line]
+              : [...r.logs, evt.line];
+          return { ...r, logs: nextLogs };
+        }),
+      };
+    }
+    case "runFinished": {
+      return {
+        ...prev,
+        runs: prev.runs.map((r) =>
+          r.runId === evt.runId
+            ? {
+                ...r,
+                status: evt.status,
+                exitCode: evt.exitCode,
+                endedAtMs: evt.endedAtMs,
+                changedFiles: evt.changedFiles,
+                summary: evt.summary,
+              }
+            : r,
+        ),
+      };
+    }
+    case "runtimeUpdatesChanged": {
+      return {
+        ...prev,
+        runtimeUpdates: evt.runtimeUpdates,
+        autoUpdateRuntimes: evt.autoUpdateRuntimes,
+      };
+    }
+  }
+}
+
+export default App;

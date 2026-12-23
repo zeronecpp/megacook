@@ -1,0 +1,10 @@
+node_modules/
+dist/
+src-tauri/target/
+*.local
+*.tsbuildinfo
+.DS_Store
+.aide.json
+aide.local.json
+project.config.json
+project.local.json

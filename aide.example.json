@@ -1,0 +1,92 @@
+{
+  "appTitle": "Aide",
+  "projectName": "MyProject",
+  "issuePrefix": "PROJ",
+  "remoteRunsDir": ".aide-runs",
+  "defaultProjectCandidates": [],
+  "presetLabels": [
+    "Feature",
+    "Bug",
+    "TypeScript",
+    "Engine / C++",
+    "UI",
+    "Network",
+    "Config",
+    "Review"
+  ],
+  "defaults": {
+    "coderName": "Project Coder",
+    "coderRole": "Full-Stack / Gameplay Agent",
+    "reviewerName": "Code Reviewer",
+    "reviewerRole": "Code Review & Quality Audit Agent",
+    "coderInstructions": "先阅读相关源码与类型定义再动手修改，保持深模块设计，并在回复末尾给出清晰的变更与验证说明。",
+    "defaultInstructions": "先阅读相关代码与类型定义再动手修改，保持深模块设计，并在回复末尾给出清晰的变更与验证说明。",
+    "sampleIssues": [
+      {
+        "title": "检查 TypeScript 编译与类型生成链路",
+        "description": "确认类型定义与构建脚本流程无类型警告，并输出可优化项。",
+        "labels": ["TypeScript", "Review"]
+      }
+    ]
+  },
+  "engine": {
+    "enabled": true,
+    "uprojectFile": "MyProject.uproject",
+    "editorTarget": "MyProjectEditor",
+    "gameTarget": "MyProject",
+    "serverTarget": "MyProjectServer",
+    "engineCandidates": [],
+    "typescriptDir": "TypeScript",
+    "typeDefFile": "Typing/ue/ue.d.ts",
+    "tsVersionsFile": null,
+    "editorTypingEndpoint": null,
+    "editorTypingPayload": null
+  },
+  "vcs": {
+    "svnAutoExcludePluginWin64": false
+  },
+  "guardrails": {
+    "protectedPathFragments": [
+      "/unrealengine/",
+      "/engine/source/"
+    ]
+  },
+  "runtimes": {
+    "cliCandidates": {},
+    "npmRegistryByScope": {},
+    "remoteUpdateCommands": {}
+  },
+  "customTasks": [
+    {
+      "id": "custom-launch-server",
+      "name": "启动 Dedicated Server",
+      "description": "示例：通过配置扩展项目专属启动/检查/构建任务，支持 ${projectRoot}、${ueRoot}、${uproject}、${editorExe}、${editorCmdExe}、${ubtExe}、${tsDir}、${param.<key>} 变量替换",
+      "category": "launch",
+      "mode": "detached",
+      "requiresUe": true,
+      "params": [
+        {
+          "key": "map",
+          "label": "启动地图",
+          "placeholder": "/Game/Maps/Main",
+          "defaultValue": "/Game/Maps/Main",
+          "kind": "text"
+        }
+      ],
+      "steps": [
+        {
+          "label": "启动 Dedicated Server",
+          "program": "${editorExe}",
+          "args": [
+            "${uproject}",
+            "-server",
+            "${param.map}",
+            "-log"
+          ],
+          "cwd": "${projectRoot}",
+          "detached": true
+        }
+      ]
+    }
+  ]
+}

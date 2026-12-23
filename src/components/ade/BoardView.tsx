@@ -1,0 +1,957 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  DndContext,
+  DragOverlay,
+  PointerSensor,
+  closestCorners,
+  useSensor,
+  useSensors,
+  type DragEndEvent,
+  type DragStartEvent,
+} from "@dnd-kit/core";
+import {
+  Archive,
+  ArchiveRestore,
+  Columns3,
+  LayoutList,
+  Loader2,
+  Plus,
+  Search,
+  SlidersHorizontal,
+  Sparkles,
+  X,
+} from "lucide-react";
+import type {
+  AddCommentRequest,
+  AdeSnapshot,
+  AgentRun,
+  CreateIssueRequest,
+  Issue,
+  IssuePriority,
+  IssueStatus,
+  ProjectConfig,
+  UpdateIssueRequest,
+} from "../../types";
+import {
+  BUILT_IN_STATUS_ORDER,
+  DEFAULT_VISIBLE_STATUSES,
+  PRIORITY_META,
+  PRIORITY_ORDER,
+  STATUS_META,
+  formatRelativeTime,
+  labelChipStyle,
+} from "./config";
+import {
+  BoardCardContent,
+  DEFAULT_CARD_DISPLAY,
+  type CardDisplayPrefs,
+} from "./BoardCard";
+import { BoardColumn, type BoardColumnSpec } from "./BoardColumn";
+import { CreateIssueModal } from "./CreateIssueModal";
+import { AgentAvatar, HumanAvatar, PriorityIcon, StatusIcon } from "./Glyphs";
+import { IssuePeek } from "./IssuePeek";
+
+type GroupByMode = "status" | "assignee" | "priority";
+type ViewMode = "board" | "list";
+
+interface BoardViewProps {
+  ade: AdeSnapshot;
+  projectConfig: ProjectConfig | null;
+  selectedIssueId: string | null;
+  onSelectIssue: (issueId: string | null) => void;
+  onCreateIssue: (req: CreateIssueRequest) => Promise<void>;
+  onUpdateIssue: (req: UpdateIssueRequest) => Promise<void>;
+  onArchiveStatusIssues: (status: IssueStatus) => Promise<void>;
+  onDeleteIssue: (issueId: string) => Promise<void>;
+  onAddComment: (req: AddCommentRequest) => Promise<void>;
+  onDispatchAgent: (
+    issueId: string,
+    agentId?: string | null,
+    promptNote?: string | null,
+    freshSession?: boolean,
+  ) => Promise<void>;
+  onCancelRun: (runId: string) => Promise<void>;
+}
+
+export function BoardView({
+  ade,
+  projectConfig,
+  selectedIssueId,
+  onSelectIssue,
+  onCreateIssue,
+  onUpdateIssue,
+  onArchiveStatusIssues,
+  onDeleteIssue,
+  onAddComment,
+  onDispatchAgent,
+  onCancelRun,
+}: BoardViewProps) {
+  const [viewMode, setViewMode] = useState<ViewMode>("board");
+  const [showArchived, setShowArchived] = useState(false);
+  const [groupBy, setGroupBy] = useState<GroupByMode>("status");
+  const [search, setSearch] = useState("");
+  const [priorityFilter, setPriorityFilter] = useState<IssuePriority | "all">("all");
+  const [assigneeFilter, setAssigneeFilter] = useState<string>("all");
+  const [visibleStatuses, setVisibleStatuses] = useState<IssueStatus[]>(
+    DEFAULT_VISIBLE_STATUSES,
+  );
+  const [displayPrefs, setDisplayPrefs] =
+    useState<CardDisplayPrefs>(DEFAULT_CARD_DISPLAY);
+  const [autoDispatchOnMove, setAutoDispatchOnMove] = useState(true);
+  const [displayMenuOpen, setDisplayMenuOpen] = useState(false);
+
+  const [createDefaults, setCreateDefaults] = useState<{
+    status?: IssueStatus;
+    priority?: IssuePriority;
+    assigneeType?: "human" | "agent" | null;
+    assigneeId?: string | null;
+  } | null>(null);
+
+  const [draggingIssueId, setDraggingIssueId] = useState<string | null>(null);
+
+  const sensors = useSensors(
+    useSensor(PointerSensor, {
+      activationConstraint: { distance: 6 },
+    }),
+  );
+
+  // Keyboard shortcuts: 'c' to create issue, Escape to close peek / menus
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+
+      if (e.key === "Escape") {
+        if (displayMenuOpen) setDisplayMenuOpen(false);
+        else if (createDefaults) setCreateDefaults(null);
+        else if (selectedIssueId) onSelectIssue(null);
+        return;
+      }
+
+      if (!inInput && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "c") {
+        e.preventDefault();
+        setCreateDefaults({ status: "todo" });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [displayMenuOpen, createDefaults, selectedIssueId, onSelectIssue]);
+
+  const agentMap = useMemo(
+    () => new Map(ade.agents.map((a) => [a.id, a])),
+    [ade.agents],
+  );
+
+  const activeRunsByIssue = useMemo(() => {
+    const map = new Map<string, AgentRun>();
+    for (const run of ade.runs) {
+      if (run.status === "running") {
+        map.set(run.issueId, run);
+      }
+    }
+    return map;
+  }, [ade.runs]);
+
+  const runCountByIssue = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const run of ade.runs) {
+      map.set(run.issueId, (map.get(run.issueId) ?? 0) + 1);
+    }
+    return map;
+  }, [ade.runs]);
+
+  const filteredIssues = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return ade.issues.filter((issue) => {
+      if (Boolean(issue.archived) !== showArchived) {
+        return false;
+      }
+      if (priorityFilter !== "all" && issue.priority !== priorityFilter) {
+        return false;
+      }
+      if (assigneeFilter !== "all") {
+        if (assigneeFilter === "unassigned") {
+          if (issue.assigneeId) return false;
+        } else if (assigneeFilter === "human:developer") {
+          if (issue.assigneeType !== "human") return false;
+        } else if (assigneeFilter.startsWith("agent:")) {
+          const aid = assigneeFilter.slice("agent:".length);
+          if (issue.assigneeType !== "agent" || issue.assigneeId !== aid) {
+            return false;
+          }
+        }
+      }
+      if (q) {
+        const hay = [
+          issue.identifier,
+          issue.title,
+          issue.description,
+          ...issue.labels,
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [ade.issues, showArchived, search, priorityFilter, assigneeFilter]);
+
+  const archivedCount = useMemo(
+    () => ade.issues.filter((i) => Boolean(i.archived)).length,
+    [ade.issues],
+  );
+
+  const sortedArchivedIssues = useMemo(() => {
+    if (!showArchived) return [];
+    return [...filteredIssues].sort(
+      (a, b) =>
+        (b.archivedAtMs ?? b.updatedAtMs) - (a.archivedAtMs ?? a.updatedAtMs),
+    );
+  }, [showArchived, filteredIssues]);
+
+  const columns: BoardColumnSpec[] = useMemo(() => {
+    if (groupBy === "status") {
+      return BUILT_IN_STATUS_ORDER.filter((s) => visibleStatuses.includes(s)).map(
+        (status) => ({
+          id: `col:status:${status}`,
+          title: `${STATUS_META[status].label}`,
+          subtitle: STATUS_META[status].zhLabel,
+          status,
+        }),
+      );
+    }
+    if (groupBy === "priority") {
+      return PRIORITY_ORDER.map((priority) => ({
+        id: `col:priority:${priority}`,
+        title: `${PRIORITY_META[priority].zhLabel} (${PRIORITY_META[priority].label})`,
+        priority,
+      }));
+    }
+    // groupBy === "assignee"
+    const cols: BoardColumnSpec[] = ade.agents.map((a) => ({
+      id: `col:agent:${a.id}`,
+      title: a.name,
+      assigneeType: "agent",
+      assigneeId: a.id,
+    }));
+    cols.push({
+      id: "col:human:developer",
+      title: "Developer",
+      assigneeType: "human",
+      assigneeId: "developer",
+    });
+    cols.push({
+      id: "col:unassigned",
+      title: "未指派",
+      assigneeType: null,
+      assigneeId: null,
+    });
+    return cols;
+  }, [groupBy, visibleStatuses, ade.agents]);
+
+  const issuesByColumn = useMemo(() => {
+    const map = new Map<string, Issue[]>();
+    for (const col of columns) {
+      map.set(col.id, []);
+    }
+    for (const issue of filteredIssues) {
+      let colId: string;
+      if (groupBy === "status") {
+        colId = `col:status:${issue.status}`;
+      } else if (groupBy === "priority") {
+        colId = `col:priority:${issue.priority}`;
+      } else if (issue.assigneeType === "agent" && issue.assigneeId) {
+        colId = `col:agent:${issue.assigneeId}`;
+      } else if (issue.assigneeType === "human") {
+        colId = "col:human:developer";
+      } else {
+        colId = "col:unassigned";
+      }
+      const list = map.get(colId);
+      if (list) list.push(issue);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => a.position - b.position || b.updatedAtMs - a.updatedAtMs);
+    }
+    return map;
+  }, [columns, filteredIssues, groupBy]);
+
+  const draggingIssue = useMemo(
+    () => ade.issues.find((i) => i.id === draggingIssueId) ?? null,
+    [ade.issues, draggingIssueId],
+  );
+
+  const selectedIssue = useMemo(
+    () => ade.issues.find((i) => i.id === selectedIssueId) ?? null,
+    [ade.issues, selectedIssueId],
+  );
+
+  const activeRuns = useMemo(
+    () => ade.runs.filter((r) => r.status === "running"),
+    [ade.runs],
+  );
+
+  const findColumnIdForTarget = (overId: string): string | null => {
+    if (columns.some((c) => c.id === overId)) return overId;
+    for (const [colId, list] of issuesByColumn.entries()) {
+      if (list.some((i) => i.id === overId)) return colId;
+    }
+    return null;
+  };
+
+  const handleDragStart = (evt: DragStartEvent) => {
+    setDraggingIssueId(String(evt.active.id));
+  };
+
+  const handleDragEnd = (evt: DragEndEvent) => {
+    setDraggingIssueId(null);
+    const { active, over } = evt;
+    if (!over) return;
+
+    const issueId = String(active.id);
+    const issue = ade.issues.find((i) => i.id === issueId);
+    if (!issue) return;
+
+    const targetColId = findColumnIdForTarget(String(over.id));
+    if (!targetColId) return;
+
+    const targetCol = columns.find((c) => c.id === targetColId);
+    if (!targetCol) return;
+
+    if (groupBy === "status" && targetCol.status) {
+      if (targetCol.status === issue.status) return;
+      void onUpdateIssue({
+        id: issue.id,
+        status: targetCol.status,
+        autoDispatch: autoDispatchOnMove,
+      });
+    } else if (groupBy === "priority" && targetCol.priority) {
+      if (targetCol.priority === issue.priority) return;
+      void onUpdateIssue({
+        id: issue.id,
+        priority: targetCol.priority,
+      });
+    } else if (groupBy === "assignee") {
+      const same =
+        issue.assigneeType === (targetCol.assigneeType ?? null) &&
+        issue.assigneeId === (targetCol.assigneeId ?? null);
+      if (same) return;
+      void onUpdateIssue({
+        id: issue.id,
+        updateAssignee: true,
+        assigneeType: targetCol.assigneeType ?? null,
+        assigneeId: targetCol.assigneeId ?? null,
+        autoDispatch: autoDispatchOnMove,
+      });
+    }
+  };
+
+  const toggleStatusColumn = (status: IssueStatus) => {
+    setVisibleStatuses((prev) =>
+      prev.includes(status)
+        ? prev.length > 1
+          ? prev.filter((s) => s !== status)
+          : prev
+        : [...prev, status],
+    );
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 overflow-hidden">
+      {/* Main Board / List Canvas — clicking board area auto-collapses open Issue detail */}
+      <div
+        onClick={(e) => {
+          if (!selectedIssueId || draggingIssue) return;
+          const target = e.target as HTMLElement | null;
+          if (
+            target?.closest(
+              "[data-issue-card], button, input, select, textarea, a",
+            )
+          ) {
+            return;
+          }
+          onSelectIssue(null);
+        }}
+        className="flex min-w-0 flex-1 flex-col overflow-hidden"
+      >
+        {/* Board Header Toolbar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/80 bg-zinc-950/90 px-4 py-2.5">
+          {/* Left: View title + search + filters */}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-2 pr-1">
+              <h2 className="text-sm font-semibold text-zinc-100">
+                Agent 任务看板
+              </h2>
+              <span className="rounded-md bg-zinc-900 px-1.5 py-0.5 font-mono text-[11px] text-zinc-400 ring-1 ring-zinc-800">
+                {filteredIssues.length}
+              </span>
+            </div>
+
+            {/* Search */}
+            <div className="relative w-44 sm:w-52">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={`搜索 ${projectConfig?.issuePrefix || "TASK"}-1 / 标题 / 标签...`}
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900/90 py-1 pr-6 pl-8 text-xs text-zinc-200 placeholder-zinc-500 outline-none focus:border-sky-500/60"
+              />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch("")}
+                  className="absolute top-1/2 right-1.5 -translate-y-1/2 text-zinc-500 hover:text-zinc-200"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+
+            {/* Priority Filter */}
+            <select
+              value={priorityFilter}
+              onChange={(e) =>
+                setPriorityFilter(e.target.value as IssuePriority | "all")
+              }
+              className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-300 outline-none focus:border-sky-500"
+            >
+              <option value="all">全部优先级</option>
+              {PRIORITY_ORDER.map((p) => (
+                <option key={p} value={p}>
+                  {PRIORITY_META[p].zhLabel}
+                </option>
+              ))}
+            </select>
+
+            {/* Assignee Filter */}
+            <select
+              value={assigneeFilter}
+              onChange={(e) => setAssigneeFilter(e.target.value)}
+              className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-300 outline-none focus:border-sky-500"
+            >
+              <option value="all">全部负责人</option>
+              <option value="unassigned">未指派</option>
+              <option value="human:developer">Developer</option>
+              {ade.agents.map((a) => (
+                <option key={a.id} value={`agent:${a.id}`}>
+                  🤖 {a.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* Right: Live Working Agents + GroupBy + View Toggle + Display + Create */}
+          <div className="flex items-center gap-2">
+            {/* Live Working Agents Presence */}
+            {activeRuns.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onSelectIssue(activeRuns[0].issueId)}
+                className="flex items-center gap-1.5 rounded-lg bg-sky-500/15 px-2.5 py-1 text-xs font-medium text-sky-300 ring-1 ring-sky-500/35 transition hover:bg-sky-500/25"
+                title="点击查看正在执行的 Issue"
+              >
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <span>{activeRuns.length} 个 Agent 执行中</span>
+              </button>
+            )}
+
+            {/* Archived Toggle */}
+            {(archivedCount > 0 || showArchived) && (
+              <button
+                type="button"
+                onClick={() => setShowArchived((v) => !v)}
+                className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium ring-1 transition ${
+                  showArchived
+                    ? "bg-amber-500/15 text-amber-200 ring-amber-500/40"
+                    : "bg-zinc-900 text-zinc-300 ring-zinc-800 hover:bg-zinc-800"
+                }`}
+                title={showArchived ? "返回活跃任务看板" : "查看已归档任务"}
+              >
+                <Archive className="h-3.5 w-3.5" />
+                <span>已归档</span>
+                <span className="rounded bg-zinc-800/90 px-1 font-mono text-[10px] text-zinc-300">
+                  {archivedCount}
+                </span>
+              </button>
+            )}
+
+            {/* Group By */}
+            {!showArchived && viewMode === "board" && (
+              <select
+                value={groupBy}
+                onChange={(e) => setGroupBy(e.target.value as GroupByMode)}
+                className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-300 outline-none focus:border-sky-500"
+                title="看板分组维度"
+              >
+                <option value="status">按状态分组</option>
+                <option value="assignee">按 Agent / 负责人</option>
+                <option value="priority">按优先级分组</option>
+              </select>
+            )}
+
+            {/* View Mode Toggle: Board / List */}
+            <div className="flex items-center rounded-lg bg-zinc-900 p-0.5 ring-1 ring-zinc-800">
+              <button
+                type="button"
+                onClick={() => setViewMode("board")}
+                title="看板视图"
+                className={`flex items-center gap-1 rounded-md px-2 py-1 text-xs transition ${
+                  viewMode === "board"
+                    ? "bg-zinc-800 text-zinc-100"
+                    : "text-zinc-500 hover:text-zinc-200"
+                }`}
+              >
+                <Columns3 className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode("list")}
+                title="列表视图"
+                className={`flex items-center gap-1 rounded-md px-2 py-1 text-xs transition ${
+                  viewMode === "list"
+                    ? "bg-zinc-800 text-zinc-100"
+                    : "text-zinc-500 hover:text-zinc-200"
+                }`}
+              >
+                <LayoutList className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {/* Display Options Popover */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setDisplayMenuOpen((v) => !v)}
+                className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium ring-1 transition ${
+                  displayMenuOpen
+                    ? "bg-zinc-800 text-zinc-100 ring-zinc-700"
+                    : "bg-zinc-900 text-zinc-300 ring-zinc-800 hover:bg-zinc-800"
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">显示</span>
+              </button>
+
+              {displayMenuOpen && (
+                <div className="absolute right-0 z-40 mt-1.5 w-64 rounded-xl border border-zinc-800 bg-zinc-950 p-3 shadow-2xl">
+                  <div className="space-y-3">
+                    <div>
+                      <div className="mb-1.5 text-[11px] font-semibold text-zinc-400">
+                        工作流自动化
+                      </div>
+                      <label className="flex cursor-pointer items-center justify-between gap-2 rounded-lg bg-zinc-900/70 px-2.5 py-2 text-xs text-zinc-200">
+                        <span className="flex items-center gap-1.5">
+                          <Sparkles className="h-3.5 w-3.5 text-sky-400" />
+                          拖拽移出 Backlog 自动派发
+                        </span>
+                        <input
+                          type="checkbox"
+                          checked={autoDispatchOnMove}
+                          onChange={(e) =>
+                            setAutoDispatchOnMove(e.target.checked)
+                          }
+                          className="h-3.5 w-3.5 accent-sky-500"
+                        />
+                      </label>
+                    </div>
+
+                    {groupBy === "status" && (
+                      <div>
+                        <div className="mb-1.5 text-[11px] font-semibold text-zinc-400">
+                          显示状态列
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {BUILT_IN_STATUS_ORDER.map((s) => {
+                            const active = visibleStatuses.includes(s);
+                            return (
+                              <button
+                                key={s}
+                                type="button"
+                                onClick={() => toggleStatusColumn(s)}
+                                className={`rounded-md px-2 py-0.5 text-[11px] transition ${
+                                  active
+                                    ? "bg-sky-500/20 text-sky-200 ring-1 ring-sky-500/40"
+                                    : "bg-zinc-900 text-zinc-500 ring-1 ring-zinc-800 hover:text-zinc-300"
+                                }`}
+                              >
+                                {STATUS_META[s].label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    <div>
+                      <div className="mb-1.5 text-[11px] font-semibold text-zinc-400">
+                        卡片字段
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5 text-xs">
+                        {(
+                          [
+                            ["priority", "优先级"],
+                            ["assignee", "负责人"],
+                            ["labels", "标签"],
+                            ["description", "描述摘要"],
+                            ["updatedAt", "更新时间"],
+                          ] as Array<[keyof CardDisplayPrefs, string]>
+                        ).map(([key, label]) => (
+                          <label
+                            key={key}
+                            className="flex cursor-pointer items-center gap-1.5 rounded bg-zinc-900/60 px-2 py-1 text-[11px] text-zinc-300"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={displayPrefs[key]}
+                              onChange={(e) =>
+                                setDisplayPrefs((prev) => ({
+                                  ...prev,
+                                  [key]: e.target.checked,
+                                }))
+                              }
+                              className="h-3 w-3 accent-sky-500"
+                            />
+                            <span>{label}</span>
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* New Issue CTA */}
+            <button
+              type="button"
+              onClick={() => setCreateDefaults({ status: "todo" })}
+              title="新建 Issue (快捷键 C)"
+              className="flex items-center gap-1.5 rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>新建 Issue</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Archived View OR Board Canvas OR List View */}
+        {showArchived ? (
+          <div className="min-h-0 flex-1 overflow-y-auto p-4">
+            <div className="mx-auto max-w-5xl space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs text-zinc-400">
+                  <Archive className="h-3.5 w-3.5 text-amber-400" />
+                  <span>
+                    已归档任务 ({sortedArchivedIssues.length}) — 完整保留讨论与 Agent 执行记录，点击可随时查看或恢复
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowArchived(false)}
+                  className="rounded-lg bg-zinc-900 px-2.5 py-1 text-xs text-zinc-300 ring-1 ring-zinc-800 hover:bg-zinc-800"
+                >
+                  返回看板
+                </button>
+              </div>
+
+              {sortedArchivedIssues.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-zinc-800 bg-zinc-900/30 py-14 text-center text-xs text-zinc-500">
+                  暂无已归档的任务
+                </div>
+              ) : (
+                <div className="overflow-hidden rounded-xl border border-zinc-800/80 bg-zinc-900/35 divide-y divide-zinc-800/60">
+                  {sortedArchivedIssues.map((issue) => {
+                    const agent =
+                      issue.assigneeType === "agent" && issue.assigneeId
+                        ? agentMap.get(issue.assigneeId)
+                        : undefined;
+                    return (
+                      <div
+                        key={issue.id}
+                        data-issue-card="true"
+                        onClick={() => onSelectIssue(issue.id)}
+                        className={`flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-xs transition hover:bg-zinc-900/80 ${
+                          selectedIssueId === issue.id ? "bg-sky-500/10" : ""
+                        }`}
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                          <StatusIcon status={issue.status} />
+                          <span className="shrink-0 font-mono text-[11px] text-zinc-500">
+                            {issue.identifier}
+                          </span>
+                          <span className="truncate font-medium text-zinc-200">
+                            {issue.title}
+                          </span>
+                          <div className="hidden items-center gap-1 md:flex">
+                            {issue.labels.slice(0, 2).map((l) => (
+                              <span
+                                key={l}
+                                className={`rounded px-1.5 py-0.5 text-[10px] ${labelChipStyle(l)}`}
+                              >
+                                {l}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-3">
+                          {agent ? (
+                            <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400">
+                              <AgentAvatar agent={agent} size="xs" />
+                              <span>{agent.name}</span>
+                            </span>
+                          ) : issue.assigneeType === "human" ? (
+                            <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-400">
+                              <HumanAvatar size="xs" />
+                              <span>Developer</span>
+                            </span>
+                          ) : null}
+                          <span className="w-20 text-right text-[10px] text-zinc-500">
+                            {formatRelativeTime(
+                              issue.archivedAtMs ?? issue.updatedAtMs,
+                            )}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void onUpdateIssue({
+                                id: issue.id,
+                                archived: false,
+                              });
+                            }}
+                            title="恢复到看板"
+                            className="inline-flex items-center gap-1 rounded-md bg-zinc-800 px-2 py-1 text-[11px] font-medium text-zinc-200 ring-1 ring-zinc-700 transition hover:bg-sky-500/20 hover:text-sky-200 hover:ring-sky-500/40"
+                          >
+                            <ArchiveRestore className="h-3 w-3" />
+                            恢复
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : viewMode === "board" ? (
+          <DndContext
+            sensors={sensors}
+            collisionDetection={closestCorners}
+            onDragStart={handleDragStart}
+            onDragEnd={handleDragEnd}
+          >
+            <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto overflow-y-hidden p-4">
+              {columns.map((col) => {
+                const colIssues = issuesByColumn.get(col.id) ?? [];
+                const handoffAgentId = col.status
+                  ? ade.handoffs[col.status]
+                  : undefined;
+                const handoffAgent = handoffAgentId
+                  ? agentMap.get(handoffAgentId)
+                  : undefined;
+
+                return (
+                  <BoardColumn
+                    key={col.id}
+                    column={col}
+                    issues={colIssues}
+                    agentMap={agentMap}
+                    handoffAgent={handoffAgent}
+                    activeRunsByIssue={activeRunsByIssue}
+                    runCountByIssue={runCountByIssue}
+                    selectedIssueId={selectedIssueId}
+                    displayPrefs={displayPrefs}
+                    autoDispatchOnMove={autoDispatchOnMove}
+                    onSelectIssue={(id) => onSelectIssue(id)}
+                    onCreateInColumn={(c) =>
+                      setCreateDefaults({
+                        status: c.status ?? "todo",
+                        priority: c.priority ?? "medium",
+                        assigneeType: c.assigneeType,
+                        assigneeId: c.assigneeId,
+                      })
+                    }
+                    onArchiveColumn={(status) =>
+                      void onArchiveStatusIssues(status)
+                    }
+                    onDispatchIssue={(issue) =>
+                      void onDispatchAgent(issue.id, issue.assigneeId)
+                    }
+                    onCancelRun={(runId) => void onCancelRun(runId)}
+                  />
+                );
+              })}
+            </div>
+
+            <DragOverlay dropAnimation={null}>
+              {draggingIssue ? (
+                <div className="w-[276px] rotate-[1.5deg] opacity-95 shadow-2xl">
+                  <BoardCardContent
+                    issue={draggingIssue}
+                    agentMap={agentMap}
+                    activeRun={activeRunsByIssue.get(draggingIssue.id)}
+                    runCount={runCountByIssue.get(draggingIssue.id) ?? 0}
+                    selected={false}
+                    displayPrefs={displayPrefs}
+                  />
+                </div>
+              ) : null}
+            </DragOverlay>
+          </DndContext>
+        ) : (
+          /* List View (compact grouped table) */
+          <div className="min-h-0 flex-1 overflow-y-auto p-4">
+            <div className="space-y-4">
+              {BUILT_IN_STATUS_ORDER.filter((s) =>
+                visibleStatuses.includes(s),
+              ).map((status) => {
+                const list = filteredIssues.filter((i) => i.status === status);
+                if (list.length === 0) return null;
+                return (
+                  <div
+                    key={status}
+                    className="overflow-hidden rounded-xl border border-zinc-800/80 bg-zinc-900/35"
+                  >
+                    <div className="flex items-center justify-between border-b border-zinc-800/70 bg-zinc-900/60 px-3.5 py-2">
+                      <div className="flex items-center gap-2">
+                        <StatusIcon status={status} />
+                        <span className="text-xs font-semibold text-zinc-100">
+                          {STATUS_META[status].label}
+                        </span>
+                        <span className="text-[11px] text-zinc-500">
+                          {STATUS_META[status].zhLabel}
+                        </span>
+                        <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                          {list.length}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setCreateDefaults({ status })}
+                        className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                    <div className="divide-y divide-zinc-800/60">
+                      {list.map((issue) => {
+                        const agent =
+                          issue.assigneeType === "agent" && issue.assigneeId
+                            ? agentMap.get(issue.assigneeId)
+                            : undefined;
+                        const activeRun = activeRunsByIssue.get(issue.id);
+                        return (
+                          <div
+                            key={issue.id}
+                            data-issue-card="true"
+                            onClick={() => onSelectIssue(issue.id)}
+                            className={`flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-xs transition hover:bg-zinc-900/80 ${
+                              selectedIssueId === issue.id
+                                ? "bg-sky-500/10"
+                                : ""
+                            }`}
+                          >
+                            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                              <PriorityIcon priority={issue.priority} />
+                              <span className="shrink-0 font-mono text-[11px] text-zinc-500">
+                                {issue.identifier}
+                              </span>
+                              <span className="truncate font-medium text-zinc-100">
+                                {issue.title}
+                              </span>
+                              <div className="hidden items-center gap-1 md:flex">
+                                {issue.labels.slice(0, 2).map((l) => (
+                                  <span
+                                    key={l}
+                                    className={`rounded px-1.5 py-0.5 text-[10px] ${labelChipStyle(l)}`}
+                                  >
+                                    {l}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div className="flex shrink-0 items-center gap-3">
+                              {activeRun && (
+                                <span className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] text-sky-300">
+                                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                  运行中
+                                </span>
+                              )}
+                              {agent ? (
+                                <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-300">
+                                  <AgentAvatar
+                                    agent={agent}
+                                    size="xs"
+                                    working={Boolean(activeRun)}
+                                  />
+                                  <span>{agent.name}</span>
+                                </span>
+                              ) : issue.assigneeType === "human" ? (
+                                <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-300">
+                                  <HumanAvatar size="xs" />
+                                  <span>Developer</span>
+                                </span>
+                              ) : (
+                                <span className="text-[11px] text-zinc-600">
+                                  未指派
+                                </span>
+                              )}
+                              <span className="w-16 text-right text-[10px] text-zinc-500">
+                                {formatRelativeTime(issue.updatedAtMs)}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Right-side Issue Peek Drawer */}
+      {selectedIssue && (
+        <IssuePeek
+          issue={selectedIssue}
+          agents={ade.agents}
+          runtimes={ade.runtimes}
+          runs={ade.runs}
+          sessions={ade.sessions ?? []}
+          presetLabels={projectConfig?.presetLabels}
+          onClose={() => onSelectIssue(null)}
+          onUpdate={onUpdateIssue}
+          onDelete={async (id) => {
+            await onDeleteIssue(id);
+            if (selectedIssueId === id) onSelectIssue(null);
+          }}
+          onAddComment={onAddComment}
+          onDispatchAgent={onDispatchAgent}
+          onCancelRun={onCancelRun}
+        />
+      )}
+
+      {/* Create Issue Modal */}
+      {createDefaults && (
+        <CreateIssueModal
+          agents={ade.agents}
+          runtimes={ade.runtimes}
+          presetLabels={projectConfig?.presetLabels}
+          defaults={createDefaults}
+          onClose={() => setCreateDefaults(null)}
+          onCreate={onCreateIssue}
+        />
+      )}
+    </div>
+  );
+}
