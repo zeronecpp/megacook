@@ -69,7 +69,7 @@ export async function uploadImageFiles(files: File[]): Promise<ImageAttachment[]
         ? file.type
         : dataUrl.match(/^data:([^;]+);base64,/)?.[1] || "image/png";
     const att = await adeApi.saveImageAttachment({
-      name: file.name || `screenshot.${mimeType.split("/")[1] || "png"}`,
+      fileName: file.name || `screenshot.${mimeType.split("/")[1] || "png"}`,
       mimeType,
       dataBase64: dataUrl,
     });
@@ -146,24 +146,25 @@ export function AttachmentThumbnails({
     <>
       <div className="flex flex-wrap items-center gap-2">
         {attachments.map((att) => {
+          const displayName = att.fileName || att.name || "image";
           const src = srcMap[att.path] || (att.path.startsWith("data:") ? att.path : "");
           return (
             <div
               key={att.id}
               className={`group relative overflow-hidden rounded-xl border border-zinc-700/80 bg-zinc-900 ${sizeClass}`}
-              title={`${att.name} (${formatBytes(att.sizeBytes)})`}
+              title={`${displayName} (${formatBytes(att.sizeBytes)})`}
             >
               {src ? (
                 <button
                   type="button"
                   onClick={() =>
-                    setLightbox({ src, name: att.name, sizeBytes: att.sizeBytes })
+                    setLightbox({ src, name: displayName, sizeBytes: att.sizeBytes })
                   }
                   className="block h-full w-full cursor-zoom-in"
                 >
                   <img
                     src={src}
-                    alt={att.name}
+                    alt={displayName}
                     className="h-full w-full object-cover transition group-hover:scale-105"
                   />
                   <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/0 opacity-0 transition group-hover:bg-black/35 group-hover:opacity-100">

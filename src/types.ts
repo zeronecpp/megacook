@@ -318,7 +318,8 @@ export interface AgentProfile {
 
 export interface ImageAttachment {
   id: string;
-  name: string;
+  fileName: string;
+  name?: string;
   mimeType: string;
   path: string;
   sizeBytes: number;
@@ -326,7 +327,7 @@ export interface ImageAttachment {
 }
 
 export interface SaveImageAttachmentRequest {
-  name?: string;
+  fileName: string;
   mimeType: string;
   dataBase64: string;
 }

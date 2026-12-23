@@ -103,10 +103,24 @@ pub fn resolve_acp_launch_spec(
         return None;
     }
 
-    let resolved_exe = runtimes
+    let cached_exe = runtimes
         .iter()
         .find(|r| r.provider == agent.provider && r.available)
         .and_then(|r| r.resolved_path.clone());
+    let resolved_exe = match cached_exe {
+        Some(ref p) if Path::new(p).is_file() => Some(p.clone()),
+        fallback => {
+            let cli_name = match agent.provider {
+                AgentProvider::Cursor => Some("cursor-agent"),
+                AgentProvider::Codebuddy => Some("codebuddy"),
+                AgentProvider::Antigravity => Some("agy"),
+                AgentProvider::Gemini => Some("gemini"),
+                AgentProvider::Opencode => Some("opencode"),
+                _ => None,
+            };
+            cli_name.and_then(resolve_cli_on_machine).or(fallback)
+        }
+    };
 
     match agent.provider {
         AgentProvider::Cursor => {

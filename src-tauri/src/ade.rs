@@ -247,6 +247,7 @@ fn default_true() -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct ImageAttachment {
     pub id: String,
+    #[serde(default, alias = "name")]
     pub file_name: String,
     pub mime_type: String,
     pub path: String,
@@ -259,6 +260,7 @@ pub struct ImageAttachment {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveImageAttachmentRequest {
+    #[serde(default, alias = "name")]
     pub file_name: String,
     pub mime_type: String,
     pub data_base64: String,
@@ -2124,7 +2126,7 @@ impl AdeManager {
         &self,
         req: SaveImageAttachmentRequest,
     ) -> Result<ImageAttachment, String> {
-        const MAX_IMAGE_BYTES: usize = 15 * 1024 * 1024;
+        const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
         let raw_b64 = req
             .data_base64
             .split_once(',')
@@ -2136,7 +2138,7 @@ impl AdeManager {
         }
         if bytes.len() > MAX_IMAGE_BYTES {
             return Err(format!(
-                "图片超过 15MB 限制（当前 {:.1} MB）",
+                "图片超过 20MB 限制（当前 {:.1} MB）",
                 bytes.len() as f64 / (1024.0 * 1024.0)
             ));
         }
@@ -2733,6 +2735,7 @@ fn is_quota_signal_line(line: &LogLine) -> bool {
     let lower = line.text.to_ascii_lowercase();
     const STRONG_SIGNALS: &[&str] = &[
         "usage limit",
+        "usage_limit_reached",
         "5-hour limit",
         "5 hour limit",
         "rate limit",
@@ -2860,7 +2863,8 @@ fn detect_quota_exhaustion_with_hint(
                 });
             }
         } else if hint.is_weekly_cap {
-            let parsed_wait = parse_relative_wait_ms(&combined_lower)
+            let parsed_wait = parse_embedded_json_quota_wait_ms(&combined_lower, now_epoch_ms)
+                .or_else(|| parse_relative_wait_ms(&combined_lower))
                 .or_else(|| parse_iso8601_wait_ms(&combined, now_epoch_ms))
                 .or_else(|| parse_clock_reset_wait_ms(&combined_lower, now_epoch_ms));
             return Some(QuotaLimitDetection {
@@ -2872,7 +2876,8 @@ fn detect_quota_exhaustion_with_hint(
         }
     }
 
-    let parsed_wait = parse_relative_wait_ms(&combined_lower)
+    let parsed_wait = parse_embedded_json_quota_wait_ms(&combined_lower, now_epoch_ms)
+        .or_else(|| parse_relative_wait_ms(&combined_lower))
         .or_else(|| parse_iso8601_wait_ms(&combined, now_epoch_ms))
         .or_else(|| parse_clock_reset_wait_ms(&combined_lower, now_epoch_ms));
 
@@ -2899,6 +2904,69 @@ fn detect_quota_exhaustion_with_hint(
             exceeds_max_wait: false,
         }),
     }
+}
+
+fn parse_embedded_json_quota_wait_ms(lower: &str, now_epoch_ms: u64) -> Option<u64> {
+    let normalized = if lower.contains("\\\"") {
+        lower.replace("\\\"", "\"")
+    } else {
+        lower.to_string()
+    };
+
+    for key in ["\"resets_at\":", "\"resetsat\":", "\"reset_at\":"] {
+        let mut search_from = 0usize;
+        while let Some(rel) = normalized[search_from..].find(key) {
+            let start = search_from + rel + key.len();
+            let slice = normalized[start..].trim_start();
+            search_from = start;
+            let digits_len = slice.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len == 0 {
+                continue;
+            }
+            if let Ok(raw) = slice[..digits_len].parse::<u64>() {
+                let target_ms = if raw < 100_000_000_000 {
+                    raw.saturating_mul(1000)
+                } else {
+                    raw
+                };
+                if target_ms > now_epoch_ms {
+                    return Some(
+                        target_ms
+                            .saturating_sub(now_epoch_ms)
+                            .saturating_add(QUOTA_SAFETY_BUFFER_MS),
+                    );
+                }
+            }
+        }
+    }
+
+    for key in [
+        "\"resets_in_seconds\":",
+        "\"resetsinseconds\":",
+        "\"retry_after_seconds\":",
+        "\"retryafterseconds\":",
+    ] {
+        let mut search_from = 0usize;
+        while let Some(rel) = normalized[search_from..].find(key) {
+            let start = search_from + rel + key.len();
+            let slice = normalized[start..].trim_start();
+            search_from = start;
+            let digits_len = slice.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_len == 0 {
+                continue;
+            }
+            if let Ok(secs) = slice[..digits_len].parse::<u64>() {
+                if secs > 0 {
+                    return Some(
+                        secs.saturating_mul(1000)
+                            .saturating_add(QUOTA_SAFETY_BUFFER_MS),
+                    );
+                }
+            }
+        }
+    }
+
+    None
 }
 
 fn parse_relative_wait_ms(lower: &str) -> Option<u64> {
@@ -3620,10 +3688,7 @@ fn probe_antigravity_quota_hint(
         return parse_antigravity_usage_json(&stdout, &agent.model, now_epoch_ms);
     }
 
-    let exe = runtimes
-        .iter()
-        .find(|r| r.provider == AgentProvider::Antigravity && r.available)
-        .and_then(|r| r.resolved_path.clone())
+    let exe = resolve_existing_runtime_path(&AgentProvider::Antigravity, runtimes, runtimes_cfg)
         .or_else(|| resolve_cli_on_machine("agy"))?;
     let (program, args) = wrap_windows_executable(&exe, vec!["usage".into(), "--json".into()]);
     let stdout =
@@ -4159,7 +4224,7 @@ fn execute_agent_run(
     manager: AdeManager,
     app: AppHandle,
     workspace: WorkspaceSnapshot,
-    runtimes: Vec<RuntimeInfo>,
+    mut runtimes: Vec<RuntimeInfo>,
     issue: Issue,
     agent: AgentProfile,
     run_id: String,
@@ -4445,6 +4510,7 @@ fn execute_agent_run(
                                 break;
                             }
                             QuotaWaitOutcome::ResumeNow => {
+                                runtimes = detect_local_runtimes(&manager.project_config().runtimes);
                                 resume_session_id =
                                     lookup_saved_session(&manager, &issue.id, &agent, &host_key);
                                 if resume_session_id.is_some() {
@@ -4484,6 +4550,7 @@ fn execute_agent_run(
         if !used_acp
             && actually_resumed
             && final_status == AgentRunStatus::Failed
+            && final_exit_code != Some(-1)
             && !cancel_flag.load(Ordering::SeqCst)
             && stdout_capture.iter().all(|l| l.trim().is_empty())
         {
@@ -5513,7 +5580,7 @@ fn execute_supervised_loop(
     manager: AdeManager,
     app: AppHandle,
     workspace: WorkspaceSnapshot,
-    runtimes: Vec<RuntimeInfo>,
+    mut runtimes: Vec<RuntimeInfo>,
     issue: Issue,
     worker: AgentProfile,
     supervisor: AgentProfile,
@@ -5823,6 +5890,8 @@ fn execute_supervised_loop(
                                     break;
                                 }
                                 QuotaWaitOutcome::ResumeNow => {
+                                    runtimes =
+                                        detect_local_runtimes(&manager.project_config().runtimes);
                                     next_resume_sid = lookup_saved_session(
                                         &manager,
                                         &issue.id,
@@ -5863,6 +5932,7 @@ fn execute_supervised_loop(
             if !used_acp
                 && actually_resumed
                 && worker_status == AgentRunStatus::Failed
+                && worker_exit != Some(-1)
                 && !cancel_flag.load(Ordering::SeqCst)
                 && worker_stdout.iter().all(|l| l.trim().is_empty())
             {
@@ -6389,6 +6459,7 @@ fn execute_supervised_loop(
                                 break;
                             }
                             QuotaWaitOutcome::ResumeNow => {
+                                runtimes = detect_local_runtimes(&manager.project_config().runtimes);
                                 continue;
                             }
                         }
@@ -7227,7 +7298,6 @@ fn build_provider_command(
     }
 
     let extra = split_shell_args(&agent.extra_args);
-    let runtime = runtimes.iter().find(|r| r.provider == agent.provider);
 
     if agent.provider == AgentProvider::Custom {
         let custom = agent.custom_command.trim();
@@ -7264,8 +7334,7 @@ fn build_provider_command(
         AgentProvider::Opencode => "未检测到本地 opencode CLI",
         AgentProvider::Custom => unreachable!(),
     };
-    let resolved = runtime
-        .and_then(|r| r.resolved_path.clone())
+    let resolved = resolve_existing_runtime_path(&agent.provider, runtimes, runtimes_cfg)
         .ok_or_else(|| missing_err.to_string())?;
     let (args, preview, stream_protocol) =
         build_standard_provider_args(agent, extra, resume_session_id, image_paths);
@@ -8604,6 +8673,30 @@ fn is_codex_bundled_binary(path: &str) -> bool {
         || norm.contains("/codex.app/contents/resources/")
 }
 
+pub fn resolve_existing_runtime_path(
+    provider: &AgentProvider,
+    runtimes: &[RuntimeInfo],
+    runtimes_cfg: &RuntimeOverridesConfig,
+) -> Option<String> {
+    let cached = runtimes
+        .iter()
+        .find(|r| r.provider == *provider && r.available)
+        .and_then(|r| r.resolved_path.clone());
+    if let Some(ref p) = cached {
+        if Path::new(p).is_file() {
+            return Some(p.clone());
+        }
+    }
+    for cand in resolved_cli_candidates(provider, runtimes_cfg) {
+        if let Some(fresh) = resolve_cli_on_machine(&cand) {
+            if Path::new(&fresh).is_file() {
+                return Some(fresh);
+            }
+        }
+    }
+    cached
+}
+
 fn resolve_bundled_codex_binary() -> Option<String> {
     let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     let mut push_if_file = |p: PathBuf| {
@@ -8642,7 +8735,7 @@ fn resolve_bundled_codex_binary() -> Option<String> {
                 .args([
                     "-NoProfile",
                     "-Command",
-                    "(Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -First 1 -ExpandProperty InstallLocation)",
+                    "(Get-AppxPackage -Name 'OpenAI.Codex' | Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1 -ExpandProperty InstallLocation)",
                 ])
                 .output()
             {
@@ -13980,6 +14073,29 @@ Host dev-linux gpu-box
             assert_eq!(decoded, sample);
         }
 
+        // SaveImageAttachmentRequest accepts `fileName`, legacy `name`, and omitted name
+        let r_fn: super::SaveImageAttachmentRequest = serde_json::from_str(
+            r#"{"fileName":"a.png","mimeType":"image/png","dataBase64":"YWJj"}"#,
+        )
+        .expect("deserialize fileName");
+        assert_eq!(r_fn.file_name, "a.png");
+        let r_name: super::SaveImageAttachmentRequest = serde_json::from_str(
+            r#"{"name":"b.png","mimeType":"image/png","dataBase64":"YWJj"}"#,
+        )
+        .expect("deserialize alias name");
+        assert_eq!(r_name.file_name, "b.png");
+        let r_omit: super::SaveImageAttachmentRequest =
+            serde_json::from_str(r#"{"mimeType":"image/png","dataBase64":"YWJj"}"#)
+                .expect("deserialize omitted fileName");
+        assert_eq!(r_omit.file_name, "");
+        let att_rt: super::ImageAttachment = serde_json::from_str(
+            r#"{"id":"i1","name":"legacy.png","mimeType":"image/png","path":"C:\\a.png"}"#,
+        )
+        .expect("deserialize legacy ImageAttachment");
+        assert_eq!(att_rt.file_name, "legacy.png");
+        let att_json = serde_json::to_string(&att_rt).expect("serialize ImageAttachment");
+        assert!(att_json.contains("\"fileName\":\"legacy.png\""));
+
         // Codex CLI attaches -i <path> for both new exec and exec resume
         let codex = AgentProfile {
             id: "codex-img".into(),
@@ -14394,6 +14510,76 @@ Host dev-linux gpu-box
         assert_eq!(
             det.wait_ms,
             (expected_5h - now_ms) + super::QUOTA_SAFETY_BUFFER_MS
+        );
+    }
+
+    #[test]
+    fn parses_embedded_json_resets_at_and_resets_in_seconds_from_router_logs() {
+        let now_secs: u64 = 1_798_042_727; // 2026-12-23T16:18:47Z
+        let now_ms = now_secs * 1000;
+        let mk = |seq: u64, stream: &str, text: &str| crate::models::LogLine {
+            seq,
+            timestamp_ms: now_ms,
+            stream: stream.into(),
+            text: text.into(),
+        };
+
+        // Exact Codex tool router log line with escaped JSON quotes
+        let raw_line = r#"[2m2026-12-23T16:18:46.842703Z[0m [31mERROR[0m [2mcodex_core::tools::router[0m[2m:[0m [3merror[0m[2m=[0mimage generation failed: http 429 Too Many Requests: Some("{\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"The usage limit has been reached\",\"plan_type\":\"plus\",\"resets_at\":1798057799,\"eligible_promo\":null,\"limit_window_minutes\":null,\"resets_in_seconds\":15072}}")"#;
+        let det = super::detect_quota_exhaustion(&[mk(1, "stderr", raw_line)], now_ms, 1)
+            .expect("detected");
+        assert!(det.parsed_reset_time);
+        assert_eq!(
+            det.wait_ms,
+            (1_798_057_799 - now_secs) * 1000 + super::QUOTA_SAFETY_BUFFER_MS
+        );
+
+        // Fallback to resets_in_seconds when resets_at is in the past / absent
+        let rel_only = r#"http 429 Too Many Requests: Some("{\"error\":{\"type\":\"usage_limit_reached\",\"resets_at\":1700000000,\"resets_in_seconds\":15072}}")"#;
+        let det_rel = super::detect_quota_exhaustion(&[mk(1, "stderr", rel_only)], now_ms, 1)
+            .expect("detected rel");
+        assert!(det_rel.parsed_reset_time);
+        assert_eq!(det_rel.wait_ms, 15_072 * 1000 + super::QUOTA_SAFETY_BUFFER_MS);
+    }
+
+    #[test]
+    fn resolve_existing_runtime_path_prefers_existing_file_and_survives_stale_path() {
+        let tmp_file = std::env::temp_dir().join(format!(
+            "megacook-rt-test-{}.exe",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_file, b"ok").expect("write tmp");
+        let tmp_str = tmp_file.to_string_lossy().to_string();
+        let cfg = crate::project_config::RuntimeOverridesConfig::default();
+
+        // Existing cached path is returned directly
+        let rts = vec![super::RuntimeInfo {
+            provider: super::AgentProvider::Custom,
+            display_name: "Custom".into(),
+            command_name: "nonexistent-megacook-cli-xyz".into(),
+            available: true,
+            resolved_path: Some(tmp_str.clone()),
+            version_hint: None,
+        }];
+        assert_eq!(
+            super::resolve_existing_runtime_path(&super::AgentProvider::Custom, &rts, &cfg),
+            Some(tmp_str)
+        );
+
+        // Stale non-existent path falls back gracefully without crashing
+        let _ = std::fs::remove_file(&tmp_file);
+        let stale = r"C:\Program Files\WindowsApps\OpenAI.Codex_0.0.0.0_deleted\app\resources\codex.exe";
+        let rts_stale = vec![super::RuntimeInfo {
+            provider: super::AgentProvider::Custom,
+            display_name: "Custom".into(),
+            command_name: "nonexistent-megacook-cli-xyz".into(),
+            available: true,
+            resolved_path: Some(stale.to_string()),
+            version_hint: None,
+        }];
+        assert_eq!(
+            super::resolve_existing_runtime_path(&super::AgentProvider::Custom, &rts_stale, &cfg),
+            Some(stale.to_string())
         );
     }
 }
