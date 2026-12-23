@@ -182,6 +182,12 @@ export const PROVIDER_META: Record<
     commandHint: "codex app-server --stdio（自动识别 Codex App / CLI）",
     badgeClass: "bg-indigo-500/15 text-indigo-300 ring-1 ring-indigo-500/30",
   },
+  antigravity: {
+    label: "Antigravity",
+    short: "Antigravity",
+    commandHint: "agy acp / agy -p --output-format stream-json --dangerously-skip-permissions",
+    badgeClass: "bg-violet-500/15 text-violet-300 ring-1 ring-violet-500/30",
+  },
   gemini: {
     label: "Gemini CLI",
     short: "Gemini",
@@ -279,6 +285,27 @@ export function formatDurationMs(startedAtMs: number, endedAtMs: number | null):
   const min = Math.floor(totalSec / 60);
   const sec = totalSec % 60;
   return `${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+}
+
+export function formatCountdownMs(targetMs: number, nowMs: number): string {
+  const diff = targetMs - nowMs;
+  if (diff <= 0) return "即将续跑";
+  const totalSec = Math.ceil(diff / 1000);
+  const h = Math.floor(totalSec / 3600);
+  const m = Math.floor((totalSec % 3600) / 60);
+  const s = totalSec % 60;
+  if (h > 0) {
+    return `${h}h ${String(m).padStart(2, "0")}m ${String(s).padStart(2, "0")}s`;
+  }
+  if (m > 0) {
+    return `${m}m ${String(s).padStart(2, "0")}s`;
+  }
+  return `${s}s`;
+}
+
+export function formatClockTime(epochMs: number): string {
+  const d = new Date(epochMs);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
 }
 
 export function labelChipStyle(label: string): string {

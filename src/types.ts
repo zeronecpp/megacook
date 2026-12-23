@@ -237,6 +237,7 @@ export type IssuePriority = "urgent" | "high" | "medium" | "low" | "none";
 export type AgentProvider =
   | "cursor"
   | "codex"
+  | "antigravity"
   | "gemini"
   | "codebuddy"
   | "claude"
@@ -379,7 +380,21 @@ export interface Issue {
   updatedAtMs: number;
 }
 
-export type AgentRunStatus = "running" | "succeeded" | "failed" | "cancelled";
+export type AgentRunStatus =
+  | "running"
+  | "waiting_quota"
+  | "succeeded"
+  | "failed"
+  | "cancelled";
+
+export interface QuotaWaitInfo {
+  resumeAtMs: number;
+  detectedAtMs: number;
+  attempt: number;
+  maxAttempts: number;
+  reason: string;
+  parsedResetTime: boolean;
+}
 
 export interface AgentSessionRecord {
   issueId: string;
@@ -419,6 +434,7 @@ export interface AgentRun {
   phase?: "worker" | "supervisor" | null;
   round?: number | null;
   transport?: "acp" | "codex_app_server" | "codex_cloud" | "cli" | null;
+  quotaWait?: QuotaWaitInfo | null;
   logs: LogLine[];
 }
 
@@ -483,6 +499,7 @@ export interface AdeSnapshot {
   runs: AgentRun[];
   handoffs: Partial<Record<IssueStatus, string>>;
   autoUpdateRuntimes: boolean;
+  autoResumeOnQuota: boolean;
   runtimeUpdates: RuntimeUpdateInfo[];
   sessions: AgentSessionRecord[];
 }
@@ -491,6 +508,8 @@ export type AdeStreamEvent =
   | { type: "snapshotUpdated"; snapshot: AdeSnapshot }
   | { type: "runStarted"; run: AgentRun }
   | { type: "runLogAppended"; runId: string; line: LogLine }
+  | { type: "runQuotaWaiting"; runId: string; quotaWait: QuotaWaitInfo }
+  | { type: "runResumed"; runId: string }
   | {
       type: "runFinished";
       runId: string;

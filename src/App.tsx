@@ -36,6 +36,7 @@ const EMPTY_ADE: AdeSnapshot = {
   runs: [],
   handoffs: {},
   autoUpdateRuntimes: true,
+  autoResumeOnQuota: true,
   runtimeUpdates: [],
   sessions: [],
 };
@@ -207,7 +208,10 @@ export function App() {
   );
 
   const activeAgentRuns = useMemo(
-    () => ade.runs.filter((r) => r.status === "running"),
+    () =>
+      ade.runs.filter(
+        (r) => r.status === "running" || r.status === "waiting_quota",
+      ),
     [ade.runs],
   );
 
@@ -360,6 +364,15 @@ export function App() {
     }
   }, []);
 
+  const handleResumeWaitingRunNow = useCallback(async (runId: string) => {
+    setErrorBanner(null);
+    try {
+      await adeApi.resumeWaitingRunNow(runId);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  }, []);
+
   const handleSaveAgent = useCallback(async (req: SaveAgentRequest) => {
     setErrorBanner(null);
     try {
@@ -494,6 +507,7 @@ export function App() {
             onAddComment={handleAddComment}
             onDispatchAgent={handleDispatchAgent}
             onCancelRun={handleCancelAgentRun}
+            onResumeWaitingRunNow={handleResumeWaitingRunNow}
           />
         )}
 
@@ -629,6 +643,34 @@ function applyAdeEvent(prev: AdeSnapshot, evt: AdeStreamEvent): AdeSnapshot {
         }),
       };
     }
+    case "runQuotaWaiting": {
+      return {
+        ...prev,
+        runs: prev.runs.map((r) =>
+          r.runId === evt.runId
+            ? {
+                ...r,
+                status: "waiting_quota",
+                quotaWait: evt.quotaWait,
+              }
+            : r,
+        ),
+      };
+    }
+    case "runResumed": {
+      return {
+        ...prev,
+        runs: prev.runs.map((r) =>
+          r.runId === evt.runId
+            ? {
+                ...r,
+                status: "running",
+                quotaWait: null,
+              }
+            : r,
+        ),
+      };
+    }
     case "runFinished": {
       return {
         ...prev,
@@ -641,6 +683,7 @@ function applyAdeEvent(prev: AdeSnapshot, evt: AdeStreamEvent): AdeSnapshot {
                 endedAtMs: evt.endedAtMs,
                 changedFiles: evt.changedFiles,
                 summary: evt.summary,
+                quotaWait: null,
               }
             : r,
         ),

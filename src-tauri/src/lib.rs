@@ -404,6 +404,29 @@ async fn ade_set_auto_update_runtimes(
 }
 
 #[tauri::command]
+async fn ade_set_auto_resume_on_quota(
+    enabled: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let ade = state.ade.clone();
+    tauri::async_runtime::spawn_blocking(move || ade.set_auto_resume_on_quota(&app, enabled))
+        .await
+        .map_err(|e| format!("保存额度自动续跑设置失败: {}", e))?
+}
+
+#[tauri::command]
+async fn ade_resume_waiting_run_now(
+    run_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let ade = state.ade.clone();
+    tauri::async_runtime::spawn_blocking(move || ade.resume_waiting_run_now(&run_id))
+        .await
+        .map_err(|e| format!("触发立即重试失败: {}", e))?
+}
+
+#[tauri::command]
 async fn ade_update_remote_runtime(
     request: UpdateRemoteRuntimeRequest,
     state: State<'_, AppState>,
@@ -436,6 +459,7 @@ pub fn run() {
             let runner = TaskRunner::new(config_dir.clone());
             let ade = AdeManager::new(config_dir, initial_project_config);
             ade.recover_detached_remote_runs(app.handle().clone());
+            ade.recover_quota_waiting_runs(app.handle().clone(), workspace.clone());
 
             app.manage(AppState {
                 workspace,
@@ -473,6 +497,8 @@ pub fn run() {
             ade_test_ssh_agent,
             ade_check_and_update_runtimes,
             ade_set_auto_update_runtimes,
+            ade_set_auto_resume_on_quota,
+            ade_resume_waiting_run_now,
             ade_update_remote_runtime,
             ade_list_codex_cloud_environments
         ])
