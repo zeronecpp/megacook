@@ -994,6 +994,19 @@ impl AdeManager {
         res
     }
 
+    pub(crate) fn cloud_thread_for_run(&self, run_id: &str, exporting: bool) -> Result<String, String> {
+        let state = self.state.lock().map_err(|_| "无法读取会话记录")?;
+        let run = state.runs.iter().find(|r| r.run_id == run_id)
+            .filter(|r| r.transport.as_deref() == Some("codex_cloud"))
+            .ok_or("找不到这次 Codex Cloud 运行，请刷新看板")?;
+        let id = run.session_id.clone().ok_or("该次运行尚未返回云会话 ID")?;
+        if exporting && state.runs.iter().any(|r| r.session_id.as_ref() == Some(&id)
+            && matches!(r.status, AgentRunStatus::Running | AgentRunStatus::WaitingQuota)) {
+            return Err("云会话正在运行，请在该任务结束后再读取文件".into());
+        }
+        Ok(id)
+    }
+
     pub fn snapshot(&self) -> AdeSnapshot {
         let runtimes = detect_local_runtimes(&self.project_config().runtimes);
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3332,7 +3345,7 @@ fn parse_clock_reset_wait_ms_with_now(
     None
 }
 
-fn run_command_stdout_with_timeout(
+pub(crate) fn run_command_stdout_with_timeout(
     program: &str,
     args: &[String],
     cwd: Option<&Path>,
@@ -8182,7 +8195,7 @@ fn strip_fresh_slash_prefix(text: &str) -> &str {
 
 /// Builds the user prompt sent to the CLI agent on a fresh session.
 /// Intentionally minimal: coding agent CLIs already inject their own system prompts,
-fn base64_encode(input: &[u8]) -> String {
+pub(crate) fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
@@ -8206,7 +8219,7 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
     let mut vals: Vec<u8> = Vec::with_capacity(input.len());
     let mut pad = 0usize;
     for b in input.bytes() {
@@ -8697,7 +8710,7 @@ pub fn resolve_existing_runtime_path(
     cached
 }
 
-fn resolve_bundled_codex_binary() -> Option<String> {
+pub(crate) fn resolve_bundled_codex_binary() -> Option<String> {
     let mut found: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     let mut push_if_file = |p: PathBuf| {
         if p.is_file() {

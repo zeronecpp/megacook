@@ -16,6 +16,7 @@ import {
   Columns3,
   LayoutList,
   Loader2,
+  PanelLeft,
   Plus,
   Search,
   SlidersHorizontal,
@@ -52,9 +53,27 @@ import { BoardColumn, type BoardColumnSpec } from "./BoardColumn";
 import { CreateIssueModal } from "./CreateIssueModal";
 import { AgentAvatar, HumanAvatar, PriorityIcon, StatusIcon } from "./Glyphs";
 import { IssuePeek } from "./IssuePeek";
+import {
+  IssueSidebar,
+  SidebarIssueRowContent,
+  type BoardGroupByMode,
+  type BoardViewMode,
+} from "./IssueSidebar";
 
-type GroupByMode = "status" | "assignee" | "priority";
-type ViewMode = "board" | "list";
+type GroupByMode = BoardGroupByMode;
+type ViewMode = BoardViewMode;
+
+const VIEW_MODE_KEY = "megacook.boardViewMode";
+
+function loadInitialViewMode(): ViewMode {
+  try {
+    const raw = window.localStorage.getItem(VIEW_MODE_KEY);
+    if (raw === "board" || raw === "list" || raw === "issue") return raw;
+  } catch {
+    // ignore
+  }
+  return "board";
+}
 
 interface BoardViewProps {
   ade: AdeSnapshot;
@@ -90,7 +109,15 @@ export function BoardView({
   onCancelRun,
   onResumeWaitingRunNow,
 }: BoardViewProps) {
-  const [viewMode, setViewMode] = useState<ViewMode>("board");
+  const [viewMode, setViewMode] = useState<ViewMode>(loadInitialViewMode);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(VIEW_MODE_KEY, viewMode);
+    } catch {
+      // ignore
+    }
+  }, [viewMode]);
   const [showArchived, setShowArchived] = useState(false);
   const [groupBy, setGroupBy] = useState<GroupByMode>("status");
   const [search, setSearch] = useState("");
@@ -133,7 +160,7 @@ export function BoardView({
       if (e.key === "Escape") {
         if (displayMenuOpen) setDisplayMenuOpen(false);
         else if (createDefaults) setCreateDefaults(null);
-        else if (selectedIssueId) onSelectIssue(null);
+        else if (selectedIssueId && viewMode !== "issue") onSelectIssue(null);
         return;
       }
 
@@ -144,7 +171,7 @@ export function BoardView({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [displayMenuOpen, createDefaults, selectedIssueId, onSelectIssue]);
+  }, [displayMenuOpen, createDefaults, selectedIssueId, viewMode, onSelectIssue]);
 
   const agentMap = useMemo(
     () => new Map(ade.agents.map((a) => [a.id, a])),
@@ -319,6 +346,27 @@ export function BoardView({
     [ade.issues, selectedIssueId],
   );
 
+  // In Issue-centric view, auto-select an Issue so the main stage is always ready
+  useEffect(() => {
+    if (viewMode !== "issue") return;
+    if (selectedIssue) return;
+    const pool = showArchived
+      ? sortedArchivedIssues
+      : columns.flatMap((c) => issuesByColumn.get(c.id) ?? []);
+    if (pool.length === 0) return;
+    const runningCandidate = pool.find((i) => activeRunsByIssue.has(i.id));
+    onSelectIssue((runningCandidate ?? pool[0]).id);
+  }, [
+    viewMode,
+    selectedIssue,
+    showArchived,
+    sortedArchivedIssues,
+    columns,
+    issuesByColumn,
+    activeRunsByIssue,
+    onSelectIssue,
+  ]);
+
   const activeRuns = useMemo(
     () => ade.runs.filter((r) => r.status === "running"),
     [ade.runs],
@@ -388,6 +436,160 @@ export function BoardView({
         : [...prev, status],
     );
   };
+
+  if (viewMode === "issue") {
+    const searchPlaceholder = `搜索 ${projectConfig?.issuePrefix || "TASK"}-1 / 标题...`;
+    return (
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <DndContext
+          sensors={sensors}
+          collisionDetection={closestCorners}
+          onDragStart={handleDragStart}
+          onDragEnd={handleDragEnd}
+        >
+          <IssueSidebar
+            viewMode={viewMode}
+            onChangeViewMode={setViewMode}
+            columns={columns}
+            issuesByColumn={issuesByColumn}
+            archivedIssues={sortedArchivedIssues}
+            archivedCount={archivedCount}
+            showArchived={showArchived}
+            onToggleArchived={() => setShowArchived((v) => !v)}
+            totalFilteredCount={filteredIssues.length}
+            search={search}
+            onChangeSearch={setSearch}
+            searchPlaceholder={searchPlaceholder}
+            groupBy={groupBy}
+            onChangeGroupBy={setGroupBy}
+            priorityFilter={priorityFilter}
+            onChangePriorityFilter={setPriorityFilter}
+            assigneeFilter={assigneeFilter}
+            onChangeAssigneeFilter={setAssigneeFilter}
+            visibleStatuses={visibleStatuses}
+            onToggleStatusColumn={toggleStatusColumn}
+            autoDispatchOnMove={autoDispatchOnMove}
+            onChangeAutoDispatchOnMove={setAutoDispatchOnMove}
+            agents={ade.agents}
+            agentMap={agentMap}
+            activeRunsByIssue={activeRunsByIssue}
+            runCountByIssue={runCountByIssue}
+            selectedIssueId={selectedIssueId}
+            nowTick={boardNowTick}
+            onSelectIssue={(id) => onSelectIssue(id)}
+            onCreateIssue={(col) =>
+              setCreateDefaults({
+                status: col?.status ?? "todo",
+                priority: col?.priority ?? "medium",
+                assigneeType: col?.assigneeType,
+                assigneeId: col?.assigneeId,
+              })
+            }
+            onArchiveColumn={(status) => void onArchiveStatusIssues(status)}
+            onRestoreArchived={(issueId) =>
+              void onUpdateIssue({ id: issueId, archived: false })
+            }
+            onDispatchIssue={(issue) =>
+              void onDispatchAgent(issue.id, issue.assigneeId)
+            }
+            onCancelRun={(runId) => void onCancelRun(runId)}
+          />
+
+          <DragOverlay dropAnimation={null}>
+            {draggingIssue ? (
+              <div className="w-[272px] overflow-hidden rounded-lg border border-sky-500/45 bg-zinc-950/95 opacity-95 shadow-2xl">
+                <SidebarIssueRowContent
+                  issue={draggingIssue}
+                  agentMap={agentMap}
+                  activeRun={activeRunsByIssue.get(draggingIssue.id)}
+                  runCount={runCountByIssue.get(draggingIssue.id) ?? 0}
+                  selected={false}
+                  nowTick={boardNowTick}
+                  onSelect={() => {}}
+                  onDispatch={() => {}}
+                  onCancelRun={() => {}}
+                />
+              </div>
+            ) : null}
+          </DragOverlay>
+        </DndContext>
+
+        {/* Main Issue-Centric Stage */}
+        {selectedIssue ? (
+          <IssuePeek
+            variant="embedded"
+            issue={selectedIssue}
+            agents={ade.agents}
+            runtimes={ade.runtimes}
+            runs={ade.runs}
+            sessions={ade.sessions ?? []}
+            presetLabels={projectConfig?.presetLabels}
+            onClose={() => onSelectIssue(null)}
+            onUpdate={onUpdateIssue}
+            onDelete={async (id) => {
+              await onDeleteIssue(id);
+              if (selectedIssueId === id) onSelectIssue(null);
+            }}
+            onAddComment={onAddComment}
+            onDispatchAgent={onDispatchAgent}
+            onCancelRun={onCancelRun}
+            onResumeWaitingRunNow={onResumeWaitingRunNow}
+          />
+        ) : (
+          <div className="flex min-w-0 flex-1 flex-col items-center justify-center gap-3 bg-zinc-950 p-8 text-center">
+            <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-zinc-900 ring-1 ring-zinc-800">
+              <PanelLeft className="h-5 w-5 text-zinc-500" />
+            </div>
+            <div className="space-y-1">
+              <h3 className="text-sm font-semibold text-zinc-200">
+                {filteredIssues.length === 0 ? "没有匹配的 Issue" : "从左侧边栏选择一个 Issue"}
+              </h3>
+              <p className="max-w-sm text-xs text-zinc-500">
+                {filteredIssues.length === 0
+                  ? "可新建一个任务，或调整左侧边栏的搜索与筛选条件。"
+                  : "左侧窄边栏支持拖拽分组、快速派发、筛选与新建，右侧专注处理当前 Issue。"}
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              {(search || priorityFilter !== "all" || assigneeFilter !== "all") && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearch("");
+                    setPriorityFilter("all");
+                    setAssigneeFilter("all");
+                  }}
+                  className="rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 ring-1 ring-zinc-800 transition hover:bg-zinc-800"
+                >
+                  清空筛选
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setCreateDefaults({ status: "todo" })}
+                className="flex items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                新建 Issue
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Create Issue Modal */}
+        {createDefaults && (
+          <CreateIssueModal
+            agents={ade.agents}
+            runtimes={ade.runtimes}
+            presetLabels={projectConfig?.presetLabels}
+            defaults={createDefaults}
+            onClose={() => setCreateDefaults(null)}
+            onCreate={onCreateIssue}
+          />
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -523,7 +725,7 @@ export function BoardView({
               </select>
             )}
 
-            {/* View Mode Toggle: Board / List */}
+            {/* View Mode Toggle: Board / List / Issue Focus */}
             <div className="flex items-center rounded-lg bg-zinc-900 p-0.5 ring-1 ring-zinc-800">
               <button
                 type="button"
@@ -548,6 +750,19 @@ export function BoardView({
                 }`}
               >
                 <LayoutList className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode("issue")}
+                title="Issue 专注视图（左侧窄边栏操作看板）"
+                className={`flex items-center gap-1 rounded-md px-2 py-1 text-xs transition ${
+                  (viewMode as ViewMode) === "issue"
+                    ? "bg-sky-500/20 text-sky-300"
+                    : "text-zinc-500 hover:text-zinc-200"
+                }`}
+              >
+                <PanelLeft className="h-3.5 w-3.5" />
+                <span className="hidden md:inline">Issue</span>
               </button>
             </div>
 

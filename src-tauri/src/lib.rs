@@ -1,7 +1,11 @@
 mod acp;
 mod ade;
 mod catalog;
+mod cloud_file;
+mod cloud_export;
 mod codex_app_server;
+mod file_open;
+mod document;
 mod models;
 mod project_config;
 mod runner;
@@ -103,6 +107,50 @@ async fn cancel_task(run_id: String, state: State<'_, AppState>) -> Result<(), S
 #[tauri::command]
 fn get_task_runs(state: State<'_, AppState>) -> Vec<TaskRunSummary> {
     state.runner.list_runs()
+}
+
+#[tauri::command]
+async fn open_cloud_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    run_id: String,
+    action: String,
+    path: String,
+) -> Result<Option<document::Preview>, String> {
+    let session = state.ade.cloud_thread_for_run(&run_id, action == "export")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        cloud_file::handle(&app, &session, &action, &path)
+    })
+    .await
+    .map_err(|e| format!("打开云端文件失败: {e}"))?
+}
+
+#[tauri::command]
+async fn preview_document(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: Option<String>,
+    action: String,
+) -> Result<Option<document::Preview>, String> {
+    let ws = state.workspace.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        document::handle(&app, &ws.project_root(), path.as_deref(), &action)
+    }).await.map_err(|e| format!("读取文档失败: {e}"))?
+}
+
+#[tauri::command]
+async fn open_workspace_file(
+    path: String,
+    line: Option<u32>,
+    column: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let ws = state.workspace.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        file_open::open(&ws.project_root(), &path, line, column)
+    })
+    .await
+    .map_err(|e| format!("打开文件失败: {}", e))?
 }
 
 #[tauri::command]
@@ -476,6 +524,9 @@ pub fn run() {
             cancel_task,
             get_task_runs,
             open_path,
+            open_workspace_file,
+            open_cloud_file,
+            preview_document,
             ade_get_snapshot,
             ade_create_issue,
             ade_update_issue,

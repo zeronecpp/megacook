@@ -1,10 +1,65 @@
-import { useState, type ReactNode } from "react";
-import ReactMarkdown from "react-markdown";
+import { createContext, useContext, useState, type ReactNode } from "react";
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { Check, Copy } from "lucide-react";
+import { Check, Copy, Download } from "lucide-react";
+import { workbenchApi } from "../../api/tauri";
+import { downloadLink, fileReference, type FileReference } from "./fileReference";
+
+const InsideLink = createContext(false);
+const LinkContext = createContext<Pick<MarkdownViewProps, "cloudRunId" | "onNavigate">>({});
+
+function FileButton({ file, children, className }: {
+  file: FileReference;
+  children: ReactNode;
+  className: string;
+}) {
+  const { cloudRunId, onNavigate } = useContext(LinkContext);
+  const [busy, setBusy] = useState(false);
+  return (
+    <button
+      type="button"
+      title={`${cloudRunId ? "下载并预览" : "打开"} ${file.path.split("?")[0]}`}
+      disabled={busy}
+      onClick={async () => {
+        setBusy(true);
+        try {
+          if (onNavigate) onNavigate(file);
+          else await workbenchApi.openWorkspaceFile(file, cloudRunId);
+        } finally {
+          setBusy(false);
+        }
+      }}
+      className={className}
+    >
+      {children}
+      {cloudRunId && <Download aria-hidden="true" className="ml-1 inline h-3 w-3 align-baseline" />}
+    </button>
+  );
+}
+
+function InlineCode({ children }: { children: ReactNode }) {
+  const inLink = useContext(InsideLink);
+  const file = !inLink && fileReference(extractText(children), true);
+  const code = (
+    <code className="rounded bg-zinc-800/90 px-1.5 py-0.5 font-mono text-[11px] text-sky-200">
+      {children}
+    </code>
+  );
+  return file ? (
+    <FileButton
+      file={file}
+      className="cursor-pointer text-left underline decoration-sky-500/40 underline-offset-2 hover:decoration-sky-300"
+    >
+      {code}
+    </FileButton>
+  ) : code;
+}
 
 interface MarkdownViewProps {
   content: string;
+  cloudRunId?: string;
+  onNavigate?: (file: FileReference) => void;
+  onAnchor?: (anchor: string) => void;
   className?: string;
 }
 
@@ -48,7 +103,7 @@ function CodeBlock({
           )}
         </button>
       </div>
-      <pre className="overflow-x-auto p-3 font-mono text-[11.5px] leading-5 text-zinc-200">
+      <pre className="mc-code-surface mc-dark-terminal overflow-x-auto p-3 font-mono text-zinc-200">
         <code>{code}</code>
       </pre>
     </div>
@@ -69,13 +124,19 @@ function extractText(node: ReactNode): string {
   return "";
 }
 
-export function MarkdownView({ content, className = "" }: MarkdownViewProps) {
+export function MarkdownView({ content, cloudRunId, onNavigate, onAnchor, className = "" }: MarkdownViewProps) {
   return (
     <div
       className={`ade-markdown min-w-0 break-words text-[12.5px] leading-6 text-zinc-200 ${className}`}
     >
+      <LinkContext.Provider value={{ cloudRunId, onNavigate }}>
       <ReactMarkdown
         remarkPlugins={[remarkGfm]}
+        urlTransform={(url, key, node) =>
+          node.tagName === "a" && key === "href" && fileReference(url)
+            ? url
+            : defaultUrlTransform(url)
+        }
         components={{
           h1: ({ children }) => (
             <h1 className="mt-4 mb-2 border-b border-zinc-800 pb-1.5 text-base font-semibold text-zinc-100 first:mt-0">
@@ -121,16 +182,33 @@ export function MarkdownView({ content, className = "" }: MarkdownViewProps) {
             </blockquote>
           ),
           hr: () => <hr className="my-3 border-zinc-800" />,
-          a: ({ href, children }) => (
-            <a
-              href={href}
-              target="_blank"
-              rel="noreferrer"
-              className="text-sky-400 underline decoration-sky-500/40 underline-offset-2 hover:text-sky-300"
-            >
-              {children}
-            </a>
-          ),
+          a: ({ href, children }) => {
+            const file = href && (cloudRunId && downloadLink(href) ? { path: href } : fileReference(href));
+            const label = <InsideLink.Provider value>{children}</InsideLink.Provider>;
+            const style = "cursor-pointer text-left text-sky-400 underline decoration-sky-500/40 underline-offset-2 hover:text-sky-300";
+            if (onAnchor && href?.startsWith("#")) {
+              return <button type="button" className={style} onClick={() => onAnchor(href.slice(1))}>{label}</button>;
+            }
+            if (file) {
+              return (
+                <FileButton file={file} className={style}>{label}</FileButton>
+              );
+            }
+            return href && defaultUrlTransform(href) ? (
+              <a href={href} target="_blank" rel="noreferrer" className={style}>
+                {label}
+              </a>
+            ) : label;
+          },
+          img: ({ src, alt }) => {
+            if (!src || !onNavigate) return <img src={src} alt={alt} />;
+            const file = fileReference(src);
+            return file ? (
+              <FileButton file={file} className="text-left text-sky-400 underline">
+                {alt || file.path}
+              </FileButton>
+            ) : <span>{alt || "外部图片"}</span>;
+          },
           strong: ({ children }) => (
             <strong className="font-semibold text-zinc-100">{children}</strong>
           ),
@@ -185,16 +263,13 @@ export function MarkdownView({ content, className = "" }: MarkdownViewProps) {
             if (codeClass?.includes("language-")) {
               return <code className={codeClass}>{children}</code>;
             }
-            return (
-              <code className="rounded bg-zinc-800/90 px-1.5 py-0.5 font-mono text-[11px] text-sky-200">
-                {children}
-              </code>
-            );
+            return <InlineCode>{children}</InlineCode>;
           },
         }}
       >
         {content}
       </ReactMarkdown>
+      </LinkContext.Provider>
     </div>
   );
 }

@@ -285,7 +285,7 @@ export function IssueLogsView({
         <div
           ref={scrollRef}
           onScroll={handleScroll}
-          className="h-full overflow-y-auto p-3 font-mono text-[11px] leading-5"
+          className="mc-code-surface mc-dark-terminal h-full overflow-y-auto p-3 font-mono"
         >
           {filteredLogs.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center gap-1.5 text-zinc-500">

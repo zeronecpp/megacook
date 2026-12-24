@@ -690,7 +690,7 @@ export function IssueThread({
                           </div>
                         </div>
 
-                        <div className="max-h-60 overflow-y-auto px-3 py-2 font-mono text-[10.5px] leading-4.5">
+                        <div className="mc-code-surface max-h-60 overflow-y-auto px-3 py-2 font-mono">
                           {inlineFilteredLogs.length === 0 ? (
                             <div className="text-zinc-600">无匹配日志</div>
                           ) : (
@@ -718,7 +718,10 @@ export function IssueThread({
                 {/* Primary Rendered Markdown Output */}
                 <div className="px-4 py-3">
                   {bodyText ? (
-                    <MarkdownView content={bodyText} />
+                    <MarkdownView
+                      content={bodyText}
+                      cloudRunId={run.transport === "codex_cloud" ? run.runId : undefined}
+                    />
                   ) : run.status === "running" ? (
                     <div className="flex items-center gap-2 py-2 text-xs text-zinc-400">
                       <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />

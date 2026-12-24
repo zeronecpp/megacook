@@ -1,3 +1,5 @@
+import { useEffect, useState, type MouseEvent } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AlertTriangle,
   ArrowUpCircle,
@@ -7,11 +9,13 @@ import {
   FolderOpen,
   GitBranch,
   Loader2,
+  Minus,
   RefreshCw,
   Rocket,
   Settings,
   Sparkles,
   Square,
+  X,
 } from "lucide-react";
 import type {
   AgentRun,
@@ -88,9 +92,66 @@ export function TopBar({
     ["launch-editor", "build-editor", "pipeline-full"].includes(r.taskId),
   );
   const editorRunning = Boolean(snapshot?.health.editorRunning);
+  const inTauri = isTauriRuntime();
+  const [isMaximized, setIsMaximized] = useState(false);
+
+  useEffect(() => {
+    if (!inTauri) return;
+    const win = getCurrentWindow();
+    let active = true;
+    void win
+      .isMaximized()
+      .then((max) => {
+        if (active) setIsMaximized(max);
+      })
+      .catch(() => {});
+
+    let unlisten: (() => void) | undefined;
+    void win
+      .onResized(() => {
+        void win
+          .isMaximized()
+          .then((max) => {
+            if (active) setIsMaximized(max);
+          })
+          .catch(() => {});
+      })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [inTauri]);
+
+  const handleHeaderMouseDown = (e: MouseEvent<HTMLElement>) => {
+    if (!inTauri || e.buttons !== 1) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, a, input, select, textarea, [data-no-drag]")) {
+      return;
+    }
+    const win = getCurrentWindow();
+    if (e.detail === 2) {
+      void win.toggleMaximize().catch(() => {});
+    } else {
+      void win.startDragging().catch(() => {});
+    }
+  };
 
   return (
-    <header className="flex h-13 shrink-0 items-center justify-between gap-3 border-b border-zinc-800/90 bg-zinc-950/95 px-4">
+    <header
+      onMouseDown={handleHeaderMouseDown}
+      className={`flex h-13 shrink-0 select-none items-center justify-between gap-3 border-b border-zinc-800/90 bg-zinc-950/95 pl-4 ${
+        inTauri ? "pr-0" : "pr-4"
+      }`}
+    >
       {/* Left: Brand & Project Path */}
       <div className="flex min-w-0 items-center gap-3">
         <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-gradient-to-br from-sky-500/25 via-indigo-500/25 to-violet-500/25 ring-1 ring-sky-400/35">
@@ -370,12 +431,69 @@ export function TopBar({
 
         <button
           onClick={onOpenSettings}
-          title="工作区与引擎路径设置"
+          title="工作区与外观设置"
           className="flex h-8 items-center gap-1.5 rounded-md bg-zinc-900 px-2.5 text-xs font-medium text-zinc-300 ring-1 ring-zinc-800 transition hover:bg-zinc-800 hover:text-white"
         >
           <Settings className="h-3.5 w-3.5" />
           <span className="hidden sm:inline">设置</span>
         </button>
+
+        {inTauri && (
+          <div className="ml-1 flex h-13 items-stretch border-l border-zinc-800/80">
+            <button
+              type="button"
+              onClick={() => void getCurrentWindow().minimize().catch(() => {})}
+              title="最小化"
+              aria-label="最小化"
+              className="flex w-11 items-center justify-center text-zinc-400 transition hover:bg-zinc-800/90 hover:text-zinc-100"
+            >
+              <Minus className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                void getCurrentWindow().toggleMaximize().catch(() => {})
+              }
+              title={isMaximized ? "向下还原" : "最大化"}
+              aria-label={isMaximized ? "向下还原" : "最大化"}
+              className="flex w-11 items-center justify-center text-zinc-400 transition hover:bg-zinc-800/90 hover:text-zinc-100"
+            >
+              {isMaximized ? (
+                <svg
+                  className="h-3 w-3"
+                  viewBox="0 0 12 12"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.2"
+                  aria-hidden="true"
+                >
+                  <path d="M3.5 3.5V1.5H10.5V8.5H8.5" />
+                  <rect x="1.5" y="3.5" width="7" height="7" rx="0.6" />
+                </svg>
+              ) : (
+                <svg
+                  className="h-3 w-3"
+                  viewBox="0 0 12 12"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.2"
+                  aria-hidden="true"
+                >
+                  <rect x="1.75" y="1.75" width="8.5" height="8.5" rx="0.75" />
+                </svg>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => void getCurrentWindow().close().catch(() => {})}
+              title="关闭"
+              aria-label="关闭"
+              className="flex w-11 items-center justify-center text-zinc-400 transition hover:bg-rose-600 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
       </div>
     </header>
   );

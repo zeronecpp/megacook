@@ -291,7 +291,7 @@ export function TerminalPanel({
                 el.scrollHeight - el.scrollTop - el.clientHeight < 36;
               if (autoScroll && !atBottom) setAutoScroll(false);
             }}
-            className="min-h-0 flex-1 overflow-y-auto bg-[#090a0d] p-3 font-mono text-[12px] leading-5"
+            className="mc-code-surface mc-dark-terminal min-h-0 flex-1 overflow-y-auto bg-[#090a0d] p-3 font-mono"
           >
             {visibleLogs.length === 0 ? (
               <div className="py-8 text-center text-xs text-zinc-600">

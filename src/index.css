@@ -6,7 +6,15 @@
   #root {
     height: 100%;
     overflow: hidden;
-    font-family: "Inter", "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+    font-family: var(
+      --mc-font-sans,
+      "Inter",
+      "Segoe UI",
+      "Microsoft YaHei UI",
+      system-ui,
+      -apple-system,
+      sans-serif
+    );
   }
 
   code,
@@ -16,7 +24,208 @@
   }
 }
 
-/* Subtle custom dark scrollbar */
+/* Font family presets */
+html[data-font="system"] {
+  --mc-font-sans: "Inter", "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+}
+
+html[data-font="clean"] {
+  --mc-font-sans: "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+}
+
+html[data-font="mono"] {
+  --mc-font-sans: "JetBrains Mono", "Cascadia Code", "Microsoft YaHei UI", monospace;
+}
+
+/* Surface theme presets (overrides Tailwind v4 --color-zinc-* tokens cleanly) */
+html[data-theme="midnight"] {
+  --color-zinc-950: #0b1120;
+  --color-zinc-900: #111a2e;
+  --color-zinc-800: #1e2a45;
+  --color-zinc-700: #2e3e5e;
+  --color-zinc-600: #4c5f82;
+  --color-zinc-500: #7588ab;
+  --color-zinc-400: #9fb0cc;
+  --color-zinc-300: #cbd5e6;
+  --color-zinc-200: #e2e8f3;
+  --color-zinc-100: #f1f5fb;
+  --color-zinc-50: #f8fafd;
+}
+
+html[data-theme="warm"] {
+  --color-zinc-950: #141210;
+  --color-zinc-900: #1e1b18;
+  --color-zinc-800: #2d2824;
+  --color-zinc-700: #413a34;
+  --color-zinc-600: #5c534b;
+  --color-zinc-500: #877d73;
+  --color-zinc-400: #aea398;
+  --color-zinc-300: #d4cbc1;
+  --color-zinc-200: #e7e0d8;
+  --color-zinc-100: #f4efe9;
+  --color-zinc-50: #faf7f3;
+}
+
+html[data-theme="daylight"] {
+  --color-zinc-950: #f8fafc;
+  --color-zinc-900: #ffffff;
+  --color-zinc-800: #e2e8f0;
+  --color-zinc-700: #cbd5e1;
+  --color-zinc-600: #94a3b8;
+  --color-zinc-500: #64748b;
+  --color-zinc-400: #475569;
+  --color-zinc-300: #334155;
+  --color-zinc-200: #1e293b;
+  --color-zinc-100: #0f172a;
+  --color-zinc-50: #020617;
+
+  /* Darken bright pastel text shades so chips/badges stay crisp on light surfaces */
+  --color-sky-200: #0369a1;
+  --color-sky-300: #0284c7;
+  --color-sky-400: #0284c7;
+  --color-emerald-200: #047857;
+  --color-emerald-300: #059669;
+  --color-emerald-400: #059669;
+  --color-amber-100: #78350f;
+  --color-amber-200: #92400e;
+  --color-amber-300: #b45309;
+  --color-amber-400: #d97706;
+  --color-rose-100: #881337;
+  --color-rose-200: #be123c;
+  --color-rose-300: #e11d48;
+  --color-rose-400: #e11d48;
+  --color-violet-200: #5b21b6;
+  --color-violet-300: #7c3aed;
+  --color-violet-400: #7c3aed;
+  --color-indigo-200: #3730a3;
+  --color-indigo-300: #4f46e5;
+  --color-indigo-400: #4f46e5;
+  --color-cyan-200: #155e75;
+  --color-cyan-300: #0e7490;
+  --color-cyan-400: #0891b2;
+}
+
+/* Accent color presets (remaps primary sky-* tokens seamlessly across all components) */
+html[data-accent="violet"] {
+  --color-sky-200: #ddd6fe;
+  --color-sky-300: #c4b5fd;
+  --color-sky-400: #a78bfa;
+  --color-sky-500: #8b5cf6;
+  --color-sky-600: #7c3aed;
+}
+
+html[data-accent="emerald"] {
+  --color-sky-200: #a7f3d0;
+  --color-sky-300: #6ee7b7;
+  --color-sky-400: #34d399;
+  --color-sky-500: #10b981;
+  --color-sky-600: #059669;
+}
+
+html[data-accent="amber"] {
+  --color-sky-200: #fde68a;
+  --color-sky-300: #fcd34d;
+  --color-sky-400: #fbbf24;
+  --color-sky-500: #f59e0b;
+  --color-sky-600: #d97706;
+}
+
+html[data-accent="rose"] {
+  --color-sky-200: #fecdd3;
+  --color-sky-300: #fda4af;
+  --color-sky-400: #fb7185;
+  --color-sky-500: #f43f5e;
+  --color-sky-600: #e11d48;
+}
+
+html[data-theme="daylight"][data-accent="violet"] {
+  --color-sky-200: #5b21b6;
+  --color-sky-300: #6d28d9;
+  --color-sky-400: #7c3aed;
+  --color-sky-500: #7c3aed;
+}
+
+html[data-theme="daylight"][data-accent="emerald"] {
+  --color-sky-200: #065f46;
+  --color-sky-300: #047857;
+  --color-sky-400: #059669;
+  --color-sky-500: #059669;
+}
+
+html[data-theme="daylight"][data-accent="amber"] {
+  --color-sky-200: #78350f;
+  --color-sky-300: #b45309;
+  --color-sky-400: #d97706;
+  --color-sky-500: #d97706;
+}
+
+html[data-theme="daylight"][data-accent="rose"] {
+  --color-sky-200: #9f1239;
+  --color-sky-300: #be123c;
+  --color-sky-400: #e11d48;
+  --color-sky-500: #e11d48;
+}
+
+/* Convert hardcoded px text utilities to rem so global root font-size scales ALL text cleanly */
+.text-\[9px\] {
+  font-size: 0.5625rem;
+}
+.text-\[9\.5px\] {
+  font-size: 0.59375rem;
+}
+.text-\[10px\] {
+  font-size: 0.625rem;
+}
+.text-\[10\.5px\] {
+  font-size: 0.65625rem;
+}
+.text-\[11px\] {
+  font-size: 0.6875rem;
+}
+.text-\[11\.5px\] {
+  font-size: 0.71875rem;
+}
+.text-\[12px\] {
+  font-size: 0.75rem;
+}
+.text-\[12\.5px\] {
+  font-size: 0.78125rem;
+}
+.text-\[13px\] {
+  font-size: 0.8125rem;
+}
+
+/* Independent code, log & diff font-size surface */
+.mc-code-surface {
+  font-size: var(--mc-code-font-size, 14px) !important;
+  line-height: 1.55;
+}
+
+/* Reduce motion preference */
+html[data-reduce-motion="true"] *,
+html[data-reduce-motion="true"] *::before,
+html[data-reduce-motion="true"] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+}
+
+/* Keep dark code/log surfaces readable even in daylight theme */
+html[data-theme="daylight"] .mc-dark-terminal {
+  color: #e4e4e7;
+  --color-zinc-200: #e4e4e7;
+  --color-zinc-300: #d4d4d8;
+  --color-zinc-400: #a1a1aa;
+  --color-zinc-500: #71717a;
+  --color-sky-300: #7dd3fc;
+  --color-emerald-300: #6ee7b7;
+  --color-emerald-400: #34d399;
+  --color-amber-300: #fcd34d;
+  --color-rose-200: #fecdd3;
+  --color-rose-300: #fda4af;
+}
+
+/* Subtle custom scrollbar */
 ::-webkit-scrollbar {
   width: 7px;
   height: 7px;
@@ -50,7 +259,7 @@
     90deg,
     rgb(161 161 170) 0%,
     rgb(244 244 245) 45%,
-    rgb(56 189 248) 55%,
+    var(--color-sky-400, rgb(56 189 248)) 55%,
     rgb(161 161 170) 100%
   );
   background-size: 220% 100%;

@@ -69,7 +69,7 @@ impl WorkspaceManager {
         self.snapshot_inner(false)
     }
 
-    fn snapshot_inner(&self, include_svn_conflicts: bool) -> WorkspaceSnapshot {
+    fn config_and_root(&self) -> (WorkspaceConfig, String) {
         let cfg = self
             .config
             .lock()
@@ -84,6 +84,15 @@ impl WorkspaceManager {
         );
 
         let project_root = resolve_project_root(&cfg, &bootstrap_cfg);
+        (cfg, project_root)
+    }
+
+    pub fn project_root(&self) -> PathBuf {
+        PathBuf::from(self.config_and_root().1)
+    }
+
+    fn snapshot_inner(&self, include_svn_conflicts: bool) -> WorkspaceSnapshot {
+        let (cfg, project_root) = self.config_and_root();
         let project_path = Path::new(&project_root);
 
         // Reload with resolved project_root so `<project_root>/.megacook.json` takes effect

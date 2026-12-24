@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  ExternalLink,
   FileCode2,
   GitBranch,
   Loader2,
@@ -11,6 +12,7 @@ import {
   Search,
 } from "lucide-react";
 import { adeApi } from "../../api/ade";
+import { workbenchApi } from "../../api/tauri";
 import type { WorkspaceDiffInfo, WorkspaceFileDiff } from "../../types";
 
 interface IssueDiffViewProps {
@@ -358,6 +360,15 @@ export function IssueDiffView({
                     </span>
                   )}
                 </div>
+                <button
+                  type="button"
+                  onClick={() => void workbenchApi.openWorkspaceFile({ path: selectedFile })}
+                  title={selectedFile}
+                  className="ml-auto inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-sky-400 transition hover:bg-zinc-800 hover:text-sky-300"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                  打开文件
+                </button>
                 {activeFileDiff?.diff && (
                   <button
                     type="button"
@@ -399,7 +410,7 @@ export function IssueDiffView({
                   当前文件相对 HEAD 无文本差异（可能已提交、已还原，或仅在远端/云端修改）。
                 </div>
               ) : (
-                <div className="min-w-max py-2 font-mono text-[11px] leading-5">
+                <div className="mc-code-surface min-w-max py-2 font-mono">
                   {parsedLines.map((line, i) => {
                     const rowClass =
                       line.kind === "add"
