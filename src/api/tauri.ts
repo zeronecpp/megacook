@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { message, open as openDialog } from "@tauri-apps/plugin-dialog";
+import type { FileReference } from "../components/ade/fileReference";
+
 import type {
   ProjectConfig,
   RunTaskRequest,
@@ -10,6 +12,20 @@ import type {
   WorkspaceConfig,
   WorkspaceSnapshot,
 } from "../types";
+
+export type ViewerTarget = FileReference & { runId?: string };
+export interface Preview {
+  name: string;
+  size: number;
+  path: string;
+  source: "local" | "picked" | "cached" | "temp" | "import" | "download";
+  kind: "markdown" | "text" | "image" | "pdf" | "binary";
+  content: string | null;
+}
+
+export function showDocument(target: ViewerTarget | null) {
+  window.dispatchEvent(new CustomEvent("megacook:document", { detail: target }));
+}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -313,6 +329,40 @@ export const workbenchApi = {
   async getTaskRuns(): Promise<TaskRunSummary[]> {
     if (!isTauriRuntime()) return structuredClone(mockRuns);
     return invoke<TaskRunSummary[]>("get_task_runs");
+  },
+
+  async openWorkspaceFile(
+    file: { path: string; line?: number; column?: number },
+    cloudRunId?: string,
+  ): Promise<void> {
+    if (!isTauriRuntime()) {
+      window.alert("请在 MegaCook 桌面端打开本地文件。");
+      return;
+    }
+    try {
+      if (cloudRunId || /\.(?:md|markdown|mdown|mkd)$/i.test(file.path)) {
+        showDocument({ ...file, runId: cloudRunId });
+      } else {
+        await invoke<void>("open_workspace_file", { ...file });
+      }
+    } catch (error) {
+      await message(String(error), { title: "无法打开文件", kind: "error" });
+    }
+  },
+
+  async readDocument(target: ViewerTarget | null, action: "download" | "export" | "import" | "thread" = "download") {
+    if (target?.runId) {
+      return invoke<Preview | null>("open_cloud_file", {
+        runId: target.runId, path: target.path, action,
+      });
+    }
+    return invoke<Preview | null>("preview_document", {
+      path: target?.path ?? null, action: target ? "preview" : "pick",
+    });
+  },
+
+  async saveDocument(path: string) {
+    await invoke("preview_document", { path, action: "save" });
   },
 
   async openPath(path: string): Promise<void> {

@@ -16,6 +16,7 @@ import {
   Maximize2,
   MessageSquare,
   Minimize2,
+  PanelRight,
   Play,
   RotateCcw,
   Send,
@@ -136,6 +137,7 @@ interface IssuePeekProps {
   runs: AgentRun[];
   sessions: AgentSessionRecord[];
   presetLabels?: string[];
+  variant?: "drawer" | "embedded";
   onClose: () => void;
   onUpdate: (req: UpdateIssueRequest) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
@@ -157,6 +159,7 @@ export function IssuePeek({
   runs,
   sessions,
   presetLabels,
+  variant = "drawer",
   onClose,
   onUpdate,
   onDelete,
@@ -180,6 +183,7 @@ export function IssuePeek({
   const [selectedLogRunId, setSelectedLogRunId] = useState<string | null>(null);
   const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
   const [focusMode, setFocusMode] = useState(false);
+  const [showInspector, setShowInspector] = useState(true);
   const [peekWidth, setPeekWidth] = useState<number>(loadInitialPeekWidth);
   const [resizing, setResizing] = useState(false);
   const [showCompactDetails, setShowCompactDetails] = useState(false);
@@ -222,7 +226,10 @@ export function IssuePeek({
     return latest.logs.filter((l) => l.stream === "stderr").length;
   }, [issueRuns]);
 
-  const isSplitLayout = focusMode || peekWidth >= SPLIT_LAYOUT_THRESHOLD;
+  const isEmbedded = variant === "embedded";
+  const isSplitLayout = isEmbedded
+    ? showInspector
+    : focusMode || peekWidth >= SPLIT_LAYOUT_THRESHOLD;
   const isWideDrawer = peekWidth >= SPLIT_LAYOUT_THRESHOLD;
 
   useEffect(() => {
@@ -267,13 +274,13 @@ export function IssuePeek({
       }
       if (focusMode) {
         setFocusMode(false);
-      } else {
+      } else if (!isEmbedded) {
         onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [focusMode, onClose]);
+  }, [focusMode, isEmbedded, onClose]);
 
   useEffect(() => {
     setTitleDraft(issue.title);
@@ -1000,16 +1007,18 @@ export function IssuePeek({
 
   const shellContent = (
     <aside
-      style={focusMode ? undefined : { width: `${peekWidth}px` }}
+      style={focusMode || isEmbedded ? undefined : { width: `${peekWidth}px` }}
       className={
         focusMode
           ? "relative flex h-full w-full flex-col overflow-hidden rounded-2xl border border-zinc-800 bg-zinc-950 shadow-2xl"
-          : "relative flex h-full max-w-[92vw] shrink-0 flex-col border-l border-zinc-800/90 bg-zinc-950 shadow-2xl"
+          : isEmbedded
+            ? "relative flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-zinc-950"
+            : "relative flex h-full max-w-[92vw] shrink-0 flex-col border-l border-zinc-800/90 bg-zinc-950 shadow-2xl"
       }
       onClick={(e) => e.stopPropagation()}
     >
       {/* Left Edge Drag-to-Resize Handle (Drawer Mode) */}
-      {!focusMode && (
+      {!focusMode && !isEmbedded && (
         <div
           onMouseDown={(e) => {
             e.preventDefault();
@@ -1068,56 +1077,74 @@ export function IssuePeek({
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
-          <button
-            type="button"
-            onClick={() => setFocusMode((v) => !v)}
-            title={
-              focusMode
-                ? "退出全屏专注模式 (Esc)"
-                : "全屏双栏专注模式（左侧对话/Diff/日志 + 输入框，右侧属性与任务详情）"
-            }
-            className={`flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition ${
-              focusMode
-                ? "bg-sky-500/20 text-sky-200 ring-1 ring-sky-500/40"
-                : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-            }`}
-          >
-            {focusMode ? (
-              <>
-                <Minimize2 className="h-3.5 w-3.5" />
-                <span>退出专注</span>
-              </>
-            ) : (
-              <>
-                <Expand className="h-3.5 w-3.5" />
-                <span>专注</span>
-              </>
-            )}
-          </button>
-
-          {!focusMode && (
+          {isEmbedded ? (
             <button
               type="button"
-              onClick={toggleWide}
-              title={
-                isWideDrawer
-                  ? "切回紧凑抽屉宽度"
-                  : "拓宽为左右双栏布局"
-              }
-              className="flex h-7 items-center gap-1 rounded-md px-2 text-[11px] text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+              onClick={() => setShowInspector((v) => !v)}
+              title={showInspector ? "收起右侧属性面板" : "展开右侧属性面板"}
+              className={`flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition ${
+                showInspector
+                  ? "bg-sky-500/15 text-sky-300 ring-1 ring-sky-500/35"
+                  : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+              }`}
             >
-              {isWideDrawer ? (
-                <>
-                  <Minimize2 className="h-3.5 w-3.5" />
-                  <span>窄屏</span>
-                </>
-              ) : (
-                <>
-                  <Maximize2 className="h-3.5 w-3.5" />
-                  <span>双栏</span>
-                </>
-              )}
+              <PanelRight className="h-3.5 w-3.5" />
+              <span>属性</span>
             </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => setFocusMode((v) => !v)}
+                title={
+                  focusMode
+                    ? "退出全屏专注模式 (Esc)"
+                    : "全屏双栏专注模式（左侧对话/Diff/日志 + 输入框，右侧属性与任务详情）"
+                }
+                className={`flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition ${
+                  focusMode
+                    ? "bg-sky-500/20 text-sky-200 ring-1 ring-sky-500/40"
+                    : "text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+                }`}
+              >
+                {focusMode ? (
+                  <>
+                    <Minimize2 className="h-3.5 w-3.5" />
+                    <span>退出专注</span>
+                  </>
+                ) : (
+                  <>
+                    <Expand className="h-3.5 w-3.5" />
+                    <span>专注</span>
+                  </>
+                )}
+              </button>
+
+              {!focusMode && (
+                <button
+                  type="button"
+                  onClick={toggleWide}
+                  title={
+                    isWideDrawer
+                      ? "切回紧凑抽屉宽度"
+                      : "拓宽为左右双栏布局"
+                  }
+                  className="flex h-7 items-center gap-1 rounded-md px-2 text-[11px] text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+                >
+                  {isWideDrawer ? (
+                    <>
+                      <Minimize2 className="h-3.5 w-3.5" />
+                      <span>窄屏</span>
+                    </>
+                  ) : (
+                    <>
+                      <Maximize2 className="h-3.5 w-3.5" />
+                      <span>双栏</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </>
           )}
 
           <button
@@ -1150,17 +1177,19 @@ export function IssuePeek({
           >
             <Trash2 className="h-3.5 w-3.5" />
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              setFocusMode(false);
-              onClose();
-            }}
-            title="关闭详情 (Esc)"
-            className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          {!isEmbedded && (
+            <button
+              type="button"
+              onClick={() => {
+                setFocusMode(false);
+                onClose();
+              }}
+              title="关闭详情 (Esc)"
+              className="flex h-7 w-7 items-center justify-center rounded-md text-zinc-400 transition hover:bg-zinc-800 hover:text-zinc-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
         </div>
       </div>
 

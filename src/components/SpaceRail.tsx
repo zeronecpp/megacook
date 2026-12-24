@@ -1,4 +1,5 @@
-import { Bot, KanbanSquare, Settings, TerminalSquare } from "lucide-react";
+import { showDocument } from "../api/tauri";
+import { BookOpen, Bot, KanbanSquare, Settings, TerminalSquare } from "lucide-react";
 import type { AppSpace } from "../types";
 
 interface SpaceRailProps {
@@ -51,7 +52,7 @@ export function SpaceRail({
   return (
     <nav
       aria-label="ADE 空间导航"
-      className="flex w-[62px] shrink-0 flex-col items-center justify-between border-r border-zinc-800/90 bg-zinc-950 py-3"
+      className="flex w-16 shrink-0 flex-col items-center justify-between border-r border-zinc-800/90 bg-zinc-950 py-3"
     >
       <div className="flex flex-col items-center gap-2">
         {navItems.map(({ key, label, icon: Icon, badge, badgePulse, dot }) => {
@@ -88,6 +89,15 @@ export function SpaceRail({
             </button>
           );
         })}
+        <button
+          type="button"
+          title="打开 Markdown 文件"
+          onClick={() => showDocument(null)}
+          className="flex w-12 flex-col items-center gap-1 rounded-xl py-2 text-[10px] font-medium text-zinc-500 transition hover:bg-zinc-900 hover:text-zinc-200"
+        >
+          <BookOpen className="h-4.5 w-4.5" />
+          阅读器
+        </button>
       </div>
 
       <button
