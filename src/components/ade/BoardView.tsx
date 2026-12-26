@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   DndContext,
   DragOverlay,
@@ -95,6 +95,8 @@ interface BoardViewProps {
   onResumeWaitingRunNow: (runId: string) => Promise<void>;
 }
 
+const EMPTY_SESSIONS: AdeSnapshot["sessions"] = [];
+
 export function BoardView({
   ade,
   projectConfig,
@@ -109,6 +111,20 @@ export function BoardView({
   onCancelRun,
   onResumeWaitingRunNow,
 }: BoardViewProps) {
+  const handleClosePeek = useCallback(() => {
+    onSelectIssue(null);
+  }, [onSelectIssue]);
+
+  const handleDeleteSelectedIssue = useCallback(
+    async (id: string) => {
+      await onDeleteIssue(id);
+      if (selectedIssueId === id) onSelectIssue(null);
+    },
+    [onDeleteIssue, onSelectIssue, selectedIssueId],
+  );
+
+  const sessionsList = ade.sessions ?? EMPTY_SESSIONS;
+
   const [viewMode, setViewMode] = useState<ViewMode>(loadInitialViewMode);
 
   useEffect(() => {
@@ -522,14 +538,11 @@ export function BoardView({
             agents={ade.agents}
             runtimes={ade.runtimes}
             runs={ade.runs}
-            sessions={ade.sessions ?? []}
+            sessions={sessionsList}
             presetLabels={projectConfig?.presetLabels}
-            onClose={() => onSelectIssue(null)}
+            onClose={handleClosePeek}
             onUpdate={onUpdateIssue}
-            onDelete={async (id) => {
-              await onDeleteIssue(id);
-              if (selectedIssueId === id) onSelectIssue(null);
-            }}
+            onDelete={handleDeleteSelectedIssue}
             onAddComment={onAddComment}
             onDispatchAgent={onDispatchAgent}
             onCancelRun={onCancelRun}
@@ -1180,14 +1193,11 @@ export function BoardView({
           agents={ade.agents}
           runtimes={ade.runtimes}
           runs={ade.runs}
-          sessions={ade.sessions ?? []}
+          sessions={sessionsList}
           presetLabels={projectConfig?.presetLabels}
-          onClose={() => onSelectIssue(null)}
+          onClose={handleClosePeek}
           onUpdate={onUpdateIssue}
-          onDelete={async (id) => {
-            await onDeleteIssue(id);
-            if (selectedIssueId === id) onSelectIssue(null);
-          }}
+          onDelete={handleDeleteSelectedIssue}
           onAddComment={onAddComment}
           onDispatchAgent={onDispatchAgent}
           onCancelRun={onCancelRun}

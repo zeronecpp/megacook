@@ -1,7 +1,7 @@
 use crate::ade::{
-    append_image_paths_to_prompt, kill_process_tree, parse_acp_session_models,
-    parse_iso8601_epoch_ms, resolve_cli_on_machine, wrap_windows_executable, AgentProfile,
-    AgentProvider, RuntimeInfo, SteerPayload,
+    append_image_paths_to_prompt, base64_encode, kill_process_tree, mime_for_image_ext,
+    parse_acp_session_models, parse_iso8601_epoch_ms, resolve_cli_on_machine,
+    wrap_windows_executable, AgentProfile, AgentProvider, RuntimeInfo, SteerPayload,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -20,6 +20,9 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const ACP_HANDSHAKE_TIMEOUT_SECS: u64 = 20;
+const ACP_SESSION_LOAD_TIMEOUT_SECS: u64 = 30;
+const ACP_GRACEFUL_CLOSE_MS: u64 = 2000;
+const ACP_MAX_INLINE_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
 const ACP_CANCEL_GRACE_MS: u64 = 2500;
 const MAX_CONSECUTIVE_TOOL_ERRORS: u32 = 5;
 const MAX_CONSECUTIVE_PERMISSION_DENIALS: u32 = 3;
@@ -1101,6 +1104,9 @@ pub struct AcpSessionClient {
     pub session_id: String,
     pub resumed: bool,
     pub load_session_supported: bool,
+    pub resume_session_supported: bool,
+    pub image_prompt_supported: bool,
+    pub resume_fallback_reason: Option<String>,
     last_usage_limits: Option<Value>,
     closed: bool,
 }
@@ -1201,6 +1207,9 @@ impl AcpSessionClient {
             session_id: String::new(),
             resumed: false,
             load_session_supported: false,
+            resume_session_supported: false,
+            image_prompt_supported: false,
+            resume_fallback_reason: None,
             last_usage_limits: None,
             closed: false,
         };
@@ -1215,35 +1224,71 @@ impl AcpSessionClient {
             }),
             Duration::from_secs(ACP_HANDSHAKE_TIMEOUT_SECS),
         )?;
-        client.load_session_supported = init_res
-            .get("agentCapabilities")
-            .and_then(|c| c.get("loadSession"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let (load_supported, resume_supported) = parse_session_resume_capabilities(&init_res);
+        client.load_session_supported = load_supported;
+        client.resume_session_supported = resume_supported;
+        client.image_prompt_supported = parse_image_prompt_capability(&init_res);
 
         let session_cwd = working_dir.to_string_lossy().to_string();
 
-        // 2. Open or load session
+        // 2. Open or resume/load session
         let mut session_res: Option<Value> = None;
         if let Some(sid) = resume_session_id.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            if client.load_session_supported {
-                if let Ok(loaded) = client.call_simple(
-                    "session/load",
-                    json!({
-                        "sessionId": sid,
-                        "cwd": session_cwd,
-                        "mcpServers": []
-                    }),
+            let mut failures: Vec<String> = Vec::new();
+            let params = json!({
+                "sessionId": sid,
+                "cwd": session_cwd,
+                "mcpServers": []
+            });
+
+            // Prefer `session/resume` when advertised: it restores context silently without replaying
+            // the entire historical transcript back over stdio.
+            if client.resume_session_supported {
+                match client.call_simple(
+                    "session/resume",
+                    params.clone(),
                     Duration::from_secs(ACP_HANDSHAKE_TIMEOUT_SECS),
                 ) {
-                    client.session_id = loaded
-                        .get("sessionId")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(sid)
-                        .to_string();
-                    client.resumed = true;
-                    session_res = Some(loaded);
+                    Ok(resumed_val) => {
+                        client.session_id = resumed_val
+                            .get("sessionId")
+                            .or_else(|| resumed_val.get("session_id"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(sid)
+                            .to_string();
+                        client.resumed = true;
+                        session_res = Some(resumed_val);
+                    }
+                    Err(err) => failures.push(err),
                 }
+            }
+
+            if session_res.is_none() && client.load_session_supported {
+                match client.call_simple(
+                    "session/load",
+                    params,
+                    Duration::from_secs(ACP_SESSION_LOAD_TIMEOUT_SECS),
+                ) {
+                    Ok(loaded) => {
+                        client.session_id = loaded
+                            .get("sessionId")
+                            .or_else(|| loaded.get("session_id"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(sid)
+                            .to_string();
+                        client.resumed = true;
+                        session_res = Some(loaded);
+                    }
+                    Err(err) => failures.push(err),
+                }
+            }
+
+            if session_res.is_none() {
+                client.resume_fallback_reason = if failures.is_empty() {
+                    Some("ACP 服务端未声明 loadSession / sessionCapabilities.resume 能力".into())
+                } else {
+                    Some(failures.join("; "))
+                };
             }
         }
 
@@ -1268,7 +1313,7 @@ impl AcpSessionClient {
 
         let session_info = session_res.unwrap_or(Value::Null);
 
-        // 3. Apply desired model via session/set_config_option when advertised
+        // 3. Apply desired model via session/set_config_option (with fallback to session/set_model)
         let trimmed_model = desired_model.trim();
         if !trimmed_model.is_empty() {
             let (available_models, current_model) = parse_acp_session_models(&session_info);
@@ -1280,15 +1325,27 @@ impl AcpSessionClient {
             if current_model.as_deref() != Some(matched_id.as_str()) {
                 let model_config_id = find_config_option_id(&session_info, "model")
                     .unwrap_or_else(|| "model".to_string());
-                let _ = client.call_simple(
-                    "session/set_config_option",
-                    json!({
-                        "sessionId": client.session_id,
-                        "configId": model_config_id,
-                        "value": matched_id
-                    }),
-                    Duration::from_secs(8),
-                );
+                let applied = client
+                    .call_simple(
+                        "session/set_config_option",
+                        json!({
+                            "sessionId": client.session_id,
+                            "configId": model_config_id,
+                            "value": matched_id
+                        }),
+                        Duration::from_secs(8),
+                    )
+                    .is_ok();
+                if !applied {
+                    let _ = client.call_simple(
+                        "session/set_model",
+                        json!({
+                            "sessionId": client.session_id,
+                            "modelId": matched_id
+                        }),
+                        Duration::from_secs(8),
+                    );
+                }
             }
         }
 
@@ -1350,6 +1407,7 @@ impl AcpSessionClient {
     pub fn run_prompt_turn<F>(
         &mut self,
         prompt: &str,
+        image_paths: &[String],
         policy: &AcpPermissionPolicy,
         cancel_flag: &Arc<AtomicBool>,
         steer_rx: Option<&mpsc::Receiver<SteerPayload>>,
@@ -1358,6 +1416,7 @@ impl AcpSessionClient {
     where
         F: FnMut(&'static str, String),
     {
+        let prompt_blocks = build_acp_prompt_blocks(prompt, image_paths, self.image_prompt_supported);
         let req_id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let req = json!({
             "jsonrpc": "2.0",
@@ -1365,7 +1424,7 @@ impl AcpSessionClient {
             "method": "session/prompt",
             "params": {
                 "sessionId": self.session_id,
-                "prompt": [{ "type": "text", "text": prompt }]
+                "prompt": prompt_blocks
             }
         });
         if let Err(err) = self.write_json(&req) {
@@ -1458,6 +1517,7 @@ impl AcpSessionClient {
                                     title,
                                     status,
                                 } => {
+                                    flush_chunk_buf(&mut chunk_buf, &mut stdout_lines, &mut on_log);
                                     if !title.is_empty() {
                                         tool_titles.insert(tool_call_id.clone(), title.clone());
                                     }
@@ -1653,16 +1713,36 @@ impl AcpSessionClient {
         }
     }
 
+    fn shutdown_child_gracefully(&mut self) {
+        if let Ok(mut g) = self.stdin.lock() {
+            *g = None;
+        }
+        // Allow the ACP subprocess a brief grace period to flush session state on stdin EOF
+        // before forcefully terminating the process tree.
+        let grace_deadline = Instant::now() + Duration::from_millis(ACP_GRACEFUL_CLOSE_MS);
+        let mut exited_cleanly = false;
+        while Instant::now() < grace_deadline {
+            match self.child.try_wait() {
+                Ok(Some(_)) => {
+                    exited_cleanly = true;
+                    break;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(25)),
+                Err(_) => break,
+            }
+        }
+        if !exited_cleanly {
+            kill_process_tree(self.pid);
+            let _ = self.child.wait();
+        }
+    }
+
     pub fn close(&mut self, pid_slot: &Arc<Mutex<Option<u32>>>) {
         if self.closed {
             return;
         }
         self.closed = true;
-        if let Ok(mut g) = self.stdin.lock() {
-            *g = None;
-        }
-        kill_process_tree(self.pid);
-        let _ = self.child.wait();
+        self.shutdown_child_gracefully();
         if let Ok(mut g) = pid_slot.lock() {
             if *g == Some(self.pid) {
                 *g = None;
@@ -1754,11 +1834,7 @@ impl Drop for AcpSessionClient {
     fn drop(&mut self) {
         if !self.closed {
             self.closed = true;
-            if let Ok(mut g) = self.stdin.lock() {
-                *g = None;
-            }
-            kill_process_tree(self.pid);
-            let _ = self.child.wait();
+            self.shutdown_child_gracefully();
         }
     }
 }
@@ -1775,6 +1851,91 @@ where
             on_log("stdout", s);
         }
     }
+}
+
+fn parse_image_prompt_capability(init_res: &Value) -> bool {
+    let caps = init_res
+        .get("agentCapabilities")
+        .or_else(|| init_res.get("agent_capabilities"));
+    caps.and_then(|c| {
+        c.get("promptCapabilities")
+            .or_else(|| c.get("prompt_capabilities"))
+    })
+    .and_then(|pc| pc.get("image"))
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false)
+}
+
+fn build_acp_prompt_blocks(
+    prompt: &str,
+    image_paths: &[String],
+    image_prompt_supported: bool,
+) -> Vec<Value> {
+    if image_paths.is_empty() {
+        return vec![json!({ "type": "text", "text": prompt })];
+    }
+    if !image_prompt_supported {
+        let effective = append_image_paths_to_prompt(prompt, image_paths);
+        return vec![json!({ "type": "text", "text": effective })];
+    }
+
+    let mut image_blocks: Vec<Value> = Vec::new();
+    let mut fallback_paths: Vec<String> = Vec::new();
+    for raw_path in image_paths {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = Path::new(trimmed);
+        let ok_size = std::fs::metadata(path)
+            .map(|m| m.is_file() && m.len() <= ACP_MAX_INLINE_IMAGE_BYTES)
+            .unwrap_or(false);
+        if ok_size {
+            if let Ok(bytes) = std::fs::read(path) {
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("png");
+                let mime = mime_for_image_ext(ext);
+                image_blocks.push(json!({
+                    "type": "image",
+                    "mimeType": mime,
+                    "data": base64_encode(&bytes)
+                }));
+                continue;
+            }
+        }
+        fallback_paths.push(trimmed.to_string());
+    }
+
+    let text = if fallback_paths.is_empty() {
+        prompt.to_string()
+    } else {
+        append_image_paths_to_prompt(prompt, &fallback_paths)
+    };
+    let mut blocks = Vec::with_capacity(1 + image_blocks.len());
+    blocks.push(json!({ "type": "text", "text": text }));
+    blocks.extend(image_blocks);
+    blocks
+}
+
+fn parse_session_resume_capabilities(init_res: &Value) -> (bool, bool) {
+    let caps = init_res
+        .get("agentCapabilities")
+        .or_else(|| init_res.get("agent_capabilities"));
+    let load_supported = caps
+        .and_then(|c| c.get("loadSession").or_else(|| c.get("load_session")))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let resume_supported = caps
+        .and_then(|c| {
+            c.get("sessionCapabilities")
+                .or_else(|| c.get("session_capabilities"))
+        })
+        .and_then(|sc| sc.get("resume"))
+        .map(|v| !v.is_null() && v.as_bool() != Some(false))
+        .unwrap_or(false);
+    (load_supported, resume_supported)
 }
 
 fn find_config_option_id(session_res: &Value, category: &str) -> Option<String> {
@@ -2100,5 +2261,86 @@ mod tests {
         // 5. Non-quota error returns None
         let normal_err = json!({ "code": -32603, "message": "file not found" });
         assert!(extract_acp_quota_hint(&normal_err, Some(&cached), now_ms).is_none());
+    }
+
+    #[test]
+    fn parses_acp_session_resume_and_load_capabilities() {
+        let both = json!({
+            "agentCapabilities": {
+                "loadSession": true,
+                "sessionCapabilities": { "resume": {} }
+            }
+        });
+        assert_eq!(parse_session_resume_capabilities(&both), (true, true));
+
+        let load_only = json!({
+            "agentCapabilities": {
+                "loadSession": true
+            }
+        });
+        assert_eq!(parse_session_resume_capabilities(&load_only), (true, false));
+
+        let resume_only_snake = json!({
+            "agent_capabilities": {
+                "load_session": false,
+                "session_capabilities": { "resume": true }
+            }
+        });
+        assert_eq!(
+            parse_session_resume_capabilities(&resume_only_snake),
+            (false, true)
+        );
+
+        let disabled = json!({
+            "agentCapabilities": {
+                "loadSession": false,
+                "sessionCapabilities": { "resume": false }
+            }
+        });
+        assert_eq!(parse_session_resume_capabilities(&disabled), (false, false));
+
+        let null_resume = json!({
+            "agentCapabilities": {
+                "sessionCapabilities": { "resume": null }
+            }
+        });
+        assert_eq!(
+            parse_session_resume_capabilities(&null_resume),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn parses_image_prompt_capability_and_builds_blocks() {
+        let cap_yes = json!({
+            "agentCapabilities": {
+                "promptCapabilities": { "image": true }
+            }
+        });
+        assert!(parse_image_prompt_capability(&cap_yes));
+
+        let cap_no = json!({ "agentCapabilities": {} });
+        assert!(!parse_image_prompt_capability(&cap_no));
+
+        // Unsupported falls back to appending path into the text block
+        let fb = build_acp_prompt_blocks("看图", &["C:\\tmp\\a.png".into()], false);
+        assert_eq!(fb.len(), 1);
+        assert!(fb[0]["text"].as_str().unwrap().contains("C:\\tmp\\a.png"));
+
+        // Supported encodes real image file as ACP image content block
+        let tmp_img = std::env::temp_dir().join("megacook_acp_img_test.png");
+        std::fs::write(&tmp_img, b"\x89PNG\r\n\x1a\n").unwrap();
+        let blocks = build_acp_prompt_blocks(
+            "看图",
+            &[tmp_img.to_string_lossy().to_string()],
+            true,
+        );
+        let _ = std::fs::remove_file(&tmp_img);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "看图");
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["mimeType"], "image/png");
+        assert!(!blocks[1]["data"].as_str().unwrap().is_empty());
     }
 }
