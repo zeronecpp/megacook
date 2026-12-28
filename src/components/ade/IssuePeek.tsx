@@ -42,7 +42,13 @@ import type {
   RuntimeInfo,
   UpdateIssueRequest,
   WorkspaceDiffInfo,
+  WorkspaceEntry,
 } from "../../types";
+import {
+  filterCompatibleAgents,
+  getWorkspaceColorMeta,
+  workspaceKindLabel,
+} from "../workspaceMeta";
 import {
   BUILT_IN_STATUS_ORDER,
   PRESET_LABELS,
@@ -97,7 +103,24 @@ function providerSupportsSessionResume(provider: AgentProvider): boolean {
   );
 }
 
-function agentHostKey(agent: AgentProfile): string {
+function agentHostKey(
+  agent: AgentProfile,
+  workspace?: WorkspaceEntry | null,
+): string {
+  if (workspace) {
+    if (workspace.target.kind === "ssh") {
+      const user = workspace.target.user.trim();
+      const host = workspace.target.host.trim();
+      const port = workspace.target.port ?? 0;
+      const cwd = workspace.target.remoteCwd.trim();
+      return `ssh:${user}@${host}:${port}:${cwd}`;
+    }
+    if (workspace.target.kind === "codex_cloud") {
+      const envId = workspace.target.envId.trim();
+      return `cloud:${envId && envId !== "asenvcfg_base" ? envId : "default"}`;
+    }
+    return "local";
+  }
   if (agent.ssh?.enabled && agent.ssh.host.trim()) {
     const user = agent.ssh.user.trim();
     const host = agent.ssh.host.trim();
@@ -134,9 +157,10 @@ function findSavedSessionForAgent(
   issueId: string,
   agent: AgentProfile | null,
   sessions: AgentSessionRecord[],
+  workspace: WorkspaceEntry | null,
 ): AgentSessionRecord | null {
   if (!agent || !providerSupportsSessionResume(agent.provider)) return null;
-  const hostKey = agentHostKey(agent);
+  const hostKey = agentHostKey(agent, workspace);
   return (
     sessions.find(
       (s) =>
@@ -151,6 +175,7 @@ function findSavedSessionForAgent(
 interface IssueComposerProps {
   issueId: string;
   issueStatus: IssueStatus;
+  issueWorkspace: WorkspaceEntry | null;
   agents: AgentProfile[];
   assignedAgent: AgentProfile | null;
   sessions: AgentSessionRecord[];
@@ -169,6 +194,7 @@ interface IssueComposerProps {
 const IssueComposer = memo(function IssueComposer({
   issueId,
   issueStatus,
+  issueWorkspace,
   agents,
   assignedAgent,
   sessions,
@@ -213,7 +239,9 @@ const IssueComposer = memo(function IssueComposer({
       : assignedAgent
         ? "assignee"
         : null;
-    const savedSession = findSavedSessionForAgent(issueId, targetAgent, sessions);
+    const savedSession = findSavedSessionForAgent(
+      issueId, targetAgent, sessions, issueWorkspace,
+    );
     const willTrigger =
       Boolean(targetAgent) && !isNoteSlash && triggerAgentEnabled;
     const willFresh = isFreshSlash || preferFreshSession;
@@ -232,6 +260,7 @@ const IssueComposer = memo(function IssueComposer({
     assignedAgent,
     sessions,
     issueId,
+    issueWorkspace,
     triggerAgentEnabled,
     preferFreshSession,
   ]);
@@ -522,6 +551,7 @@ const IssueComposer = memo(function IssueComposer({
 
 interface IssuePeekProps {
   issue: Issue;
+  workspaces?: WorkspaceEntry[];
   agents: AgentProfile[];
   runtimes: RuntimeInfo[];
   runs: AgentRun[];
@@ -544,6 +574,7 @@ interface IssuePeekProps {
 
 export const IssuePeek = memo(function IssuePeek({
   issue,
+  workspaces = [],
   agents,
   runtimes,
   runs,
@@ -690,15 +721,32 @@ export const IssuePeek = memo(function IssuePeek({
     }
   }, [activeRun?.runId]);
 
+  const issueWorkspace = useMemo(
+    () =>
+      workspaces.find((w) => w.id === issue.workspaceId) ??
+      workspaces[0] ??
+      null,
+    [workspaces, issue.workspaceId],
+  );
+
+  const compatibleAgents = useMemo(
+    () => filterCompatibleAgents(agents, issueWorkspace),
+    [agents, issueWorkspace],
+  );
+
   const refreshDiff = useCallback(async () => {
     setLoadingDiff(true);
     try {
-      const info = await adeApi.getWorkspaceDiff();
+      const info = await adeApi.getWorkspaceDiff(issue.workspaceId);
       setDiffInfo(info);
     } finally {
       setLoadingDiff(false);
     }
-  }, []);
+  }, [issue.workspaceId]);
+
+  useEffect(() => {
+    setDiffInfo(null);
+  }, [issue.workspaceId]);
 
   // Lazily load workspace diff when Diff tab is opened
   useEffect(() => {
@@ -729,11 +777,12 @@ export const IssuePeek = memo(function IssuePeek({
   );
 
   const assignedAgentSession = useMemo(
-    () => findSavedSessionForAgent(issue.id, assignedAgent, sessions),
-    [issue.id, assignedAgent, sessions],
+    () => findSavedSessionForAgent(issue.id, assignedAgent, sessions, issueWorkspace),
+    [issue.id, assignedAgent, sessions, issueWorkspace],
   );
 
   const isAgentAvailable = (agent: AgentProfile) =>
+    issueWorkspace?.target.kind === "ssh" ||
     Boolean(agent.ssh?.enabled && agent.ssh.host.trim()) ||
     agent.provider === "custom" ||
     runtimes.some((r) => r.provider === agent.provider && r.available);
@@ -1081,6 +1130,33 @@ export const IssuePeek = memo(function IssuePeek({
           </label>
         )}
 
+        {workspaces.length > 0 && (
+          <label className="block space-y-1">
+            <span className="text-[10.5px] text-zinc-500">归属项目</span>
+            <select
+              value={issue.workspaceId ?? workspaces[0]?.id ?? ""}
+              onChange={(e) =>
+                void onUpdate({
+                  id: issue.id,
+                  workspaceId: e.target.value,
+                })
+              }
+              className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 outline-none focus:border-sky-500"
+            >
+              {workspaces.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.target.kind === "codex_cloud"
+                    ? "☁ "
+                    : w.target.kind === "ssh"
+                      ? "🖥 "
+                      : "📁 "}
+                  {w.name} ({workspaceKindLabel(w.target.kind)})
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
         {stacked && (
           <label className="block space-y-1">
             <span className="text-[10.5px] text-zinc-500">负责人</span>
@@ -1091,12 +1167,12 @@ export const IssuePeek = memo(function IssuePeek({
             >
               <option value="">未指派</option>
               <option value="human:developer">👤 Developer</option>
-              {agents.map((a) => (
+              {compatibleAgents.map((a) => (
                 <option key={a.id} value={`agent:${a.id}`}>
                   🤖 {a.name}
-                  {a.ssh?.enabled && a.ssh.host.trim()
+                  {issueWorkspace?.target.kind === "ssh"
                     ? " (SSH)"
-                    : a.provider === "codex" && a.codexCloud?.enabled
+                    : issueWorkspace?.target.kind === "codex_cloud"
                       ? " (Cloud)"
                       : isAgentAvailable(a)
                         ? ""
@@ -1145,7 +1221,7 @@ export const IssuePeek = memo(function IssuePeek({
             }`}
           >
             <option value="">👤 人工（手动）</option>
-            {agents.map((a) => (
+            {compatibleAgents.map((a) => (
               <option key={a.id} value={a.id}>
                 🤖 {a.name}
               </option>
@@ -1517,6 +1593,18 @@ export const IssuePeek = memo(function IssuePeek({
               ))}
             </select>
 
+            {issueWorkspace && (
+              <span
+                className={`inline-flex max-w-36 items-center gap-1 truncate rounded-lg px-2 py-1 text-[11px] font-medium ring-1 ${getWorkspaceColorMeta(issueWorkspace.color).pill}`}
+                title={`归属项目: ${issueWorkspace.name} (${workspaceKindLabel(issueWorkspace.target.kind)})`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${getWorkspaceColorMeta(issueWorkspace.color).dot}`}
+                />
+                <span className="truncate">{issueWorkspace.name}</span>
+              </span>
+            )}
+
             <select
               value={assigneeSelectValue}
               onChange={(e) => handleAssigneeChange(e.target.value)}
@@ -1524,12 +1612,12 @@ export const IssuePeek = memo(function IssuePeek({
             >
               <option value="">未指派</option>
               <option value="human:developer">👤 Developer</option>
-              {agents.map((a) => (
+              {compatibleAgents.map((a) => (
                 <option key={a.id} value={`agent:${a.id}`}>
                   🤖 {a.name}
-                  {a.ssh?.enabled && a.ssh.host.trim()
+                  {issueWorkspace?.target.kind === "ssh"
                     ? " (SSH)"
-                    : a.provider === "codex" && a.codexCloud?.enabled
+                    : issueWorkspace?.target.kind === "codex_cloud"
                       ? " (Cloud)"
                       : isAgentAvailable(a)
                         ? ""
@@ -1656,6 +1744,7 @@ export const IssuePeek = memo(function IssuePeek({
             />
           ) : activeTab === "diff" ? (
             <IssueDiffView
+              workspaceId={issue.workspaceId}
               diffInfo={diffInfo}
               loading={loadingDiff}
               issueChangedFiles={issueChangedFiles}
@@ -1675,7 +1764,8 @@ export const IssuePeek = memo(function IssuePeek({
           <IssueComposer
             issueId={issue.id}
             issueStatus={issue.status}
-            agents={agents}
+            issueWorkspace={issueWorkspace}
+            agents={compatibleAgents}
             assignedAgent={assignedAgent}
             sessions={sessions}
             activeRunId={activeRun?.runId ?? null}

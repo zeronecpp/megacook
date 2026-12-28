@@ -13,12 +13,15 @@ import {
   Archive,
   ArchiveRestore,
   Clock,
+  Cloud,
   Columns3,
+  FolderGit2,
   LayoutList,
   Loader2,
   PanelLeft,
   Plus,
   Search,
+  Server,
   SlidersHorizontal,
   Sparkles,
   X,
@@ -33,7 +36,9 @@ import type {
   IssueStatus,
   ProjectConfig,
   UpdateIssueRequest,
+  WorkspaceEntry,
 } from "../../types";
+import { getWorkspaceColorMeta, workspaceKindLabel } from "../workspaceMeta";
 import {
   BUILT_IN_STATUS_ORDER,
   DEFAULT_VISIBLE_STATUSES,
@@ -77,6 +82,12 @@ function loadInitialViewMode(): ViewMode {
 
 interface BoardViewProps {
   ade: AdeSnapshot;
+  workspaces: WorkspaceEntry[];
+  workspaceFilter: string;
+  onChangeWorkspaceFilter: (workspaceId: string) => void;
+  pendingCreateWorkspaceId?: string | null;
+  onConsumePendingCreate?: () => void;
+  onOpenProjects?: () => void;
   projectConfig: ProjectConfig | null;
   selectedIssueId: string | null;
   onSelectIssue: (issueId: string | null) => void;
@@ -99,6 +110,12 @@ const EMPTY_SESSIONS: AdeSnapshot["sessions"] = [];
 
 export function BoardView({
   ade,
+  workspaces,
+  workspaceFilter,
+  onChangeWorkspaceFilter,
+  pendingCreateWorkspaceId,
+  onConsumePendingCreate,
+  onOpenProjects,
   projectConfig,
   selectedIssueId,
   onSelectIssue,
@@ -148,11 +165,21 @@ export function BoardView({
   const [displayMenuOpen, setDisplayMenuOpen] = useState(false);
 
   const [createDefaults, setCreateDefaults] = useState<{
+    workspaceId?: string;
     status?: IssueStatus;
     priority?: IssuePriority;
     assigneeType?: "human" | "agent" | null;
     assigneeId?: string | null;
   } | null>(null);
+
+  useEffect(() => {
+    if (!pendingCreateWorkspaceId) return;
+    setCreateDefaults({
+      workspaceId: pendingCreateWorkspaceId,
+      status: "todo",
+    });
+    onConsumePendingCreate?.();
+  }, [pendingCreateWorkspaceId, onConsumePendingCreate]);
 
   const [draggingIssueId, setDraggingIssueId] = useState<string | null>(null);
 
@@ -182,12 +209,33 @@ export function BoardView({
 
       if (!inInput && !e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === "c") {
         e.preventDefault();
-        setCreateDefaults({ status: "todo" });
+        setCreateDefaults({
+          workspaceId: workspaceFilter !== "all" ? workspaceFilter : undefined,
+          status: "todo",
+        });
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [displayMenuOpen, createDefaults, selectedIssueId, viewMode, onSelectIssue]);
+  }, [displayMenuOpen, createDefaults, selectedIssueId, viewMode, onSelectIssue, workspaceFilter]);
+
+  const workspaceMap = useMemo(
+    () => new Map(workspaces.map((w) => [w.id, w])),
+    [workspaces],
+  );
+
+  const showWorkspaceBadge =
+    workspaces.length > 1 && workspaceFilter === "all" && groupBy !== "project";
+
+  const activeIssueCountByWorkspace = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const issue of ade.issues) {
+      if (Boolean(issue.archived) !== showArchived) continue;
+      const wsId = issue.workspaceId || workspaces[0]?.id || "unassigned";
+      map.set(wsId, (map.get(wsId) ?? 0) + 1);
+    }
+    return map;
+  }, [ade.issues, showArchived, workspaces]);
 
   const agentMap = useMemo(
     () => new Map(ade.agents.map((a) => [a.id, a])),
@@ -242,6 +290,12 @@ export function BoardView({
       if (Boolean(issue.archived) !== showArchived) {
         return false;
       }
+      if (workspaceFilter !== "all") {
+        const effectiveWsId = issue.workspaceId || workspaces[0]?.id;
+        if (effectiveWsId !== workspaceFilter) {
+          return false;
+        }
+      }
       if (priorityFilter !== "all" && issue.priority !== priorityFilter) {
         return false;
       }
@@ -258,10 +312,14 @@ export function BoardView({
         }
       }
       if (q) {
+        const wsName = issue.workspaceId
+          ? workspaceMap.get(issue.workspaceId)?.name ?? ""
+          : "";
         const hay = [
           issue.identifier,
           issue.title,
           issue.description,
+          wsName,
           ...issue.labels,
         ]
           .join(" ")
@@ -270,11 +328,28 @@ export function BoardView({
       }
       return true;
     });
-  }, [ade.issues, showArchived, search, priorityFilter, assigneeFilter]);
+  }, [
+    ade.issues,
+    showArchived,
+    workspaceFilter,
+    workspaces,
+    workspaceMap,
+    search,
+    priorityFilter,
+    assigneeFilter,
+  ]);
 
   const archivedCount = useMemo(
-    () => ade.issues.filter((i) => Boolean(i.archived)).length,
-    [ade.issues],
+    () =>
+      ade.issues.filter((i) => {
+        if (!i.archived) return false;
+        if (workspaceFilter !== "all") {
+          const effectiveWsId = i.workspaceId || workspaces[0]?.id;
+          if (effectiveWsId !== workspaceFilter) return false;
+        }
+        return true;
+      }).length,
+    [ade.issues, workspaceFilter, workspaces],
   );
 
   const sortedArchivedIssues = useMemo(() => {
@@ -295,6 +370,30 @@ export function BoardView({
           status,
         }),
       );
+    }
+    if (groupBy === "project") {
+      const targetWorkspaces =
+        workspaceFilter !== "all"
+          ? workspaces.filter((w) => w.id === workspaceFilter)
+          : workspaces;
+      const cols: BoardColumnSpec[] = targetWorkspaces.map((ws) => ({
+        id: `col:workspace:${ws.id}`,
+        title: ws.name,
+        subtitle: workspaceKindLabel(ws.target.kind),
+        workspaceId: ws.id,
+        workspace: ws,
+      }));
+      const knownIds = new Set(workspaces.map((w) => w.id));
+      const hasOrphan = filteredIssues.some(
+        (i) => !i.workspaceId || !knownIds.has(i.workspaceId),
+      );
+      if (hasOrphan && workspaceFilter === "all") {
+        cols.push({
+          id: "col:workspace:unassigned",
+          title: "未归属项目",
+        });
+      }
+      return cols;
     }
     if (groupBy === "priority") {
       return PRIORITY_ORDER.map((priority) => ({
@@ -323,7 +422,7 @@ export function BoardView({
       assigneeId: null,
     });
     return cols;
-  }, [groupBy, visibleStatuses, ade.agents]);
+  }, [groupBy, visibleStatuses, ade.agents, workspaces, workspaceFilter, filteredIssues]);
 
   const issuesByColumn = useMemo(() => {
     const map = new Map<string, Issue[]>();
@@ -334,6 +433,13 @@ export function BoardView({
       let colId: string;
       if (groupBy === "status") {
         colId = `col:status:${issue.status}`;
+      } else if (groupBy === "project") {
+        colId =
+          issue.workspaceId && workspaceMap.has(issue.workspaceId)
+            ? `col:workspace:${issue.workspaceId}`
+            : workspaces[0] && map.has(`col:workspace:${workspaces[0].id}`)
+              ? `col:workspace:${workspaces[0].id}`
+              : "col:workspace:unassigned";
       } else if (groupBy === "priority") {
         colId = `col:priority:${issue.priority}`;
       } else if (issue.assigneeType === "agent" && issue.assigneeId) {
@@ -350,7 +456,7 @@ export function BoardView({
       list.sort((a, b) => a.position - b.position || b.updatedAtMs - a.updatedAtMs);
     }
     return map;
-  }, [columns, filteredIssues, groupBy]);
+  }, [columns, filteredIssues, groupBy, workspaceMap, workspaces]);
 
   const draggingIssue = useMemo(
     () => ade.issues.find((i) => i.id === draggingIssueId) ?? null,
@@ -422,6 +528,12 @@ export function BoardView({
         status: targetCol.status,
         autoDispatch: autoDispatchOnMove,
       });
+    } else if (groupBy === "project" && targetCol.workspaceId) {
+      if (targetCol.workspaceId === issue.workspaceId) return;
+      void onUpdateIssue({
+        id: issue.id,
+        workspaceId: targetCol.workspaceId,
+      });
     } else if (groupBy === "priority" && targetCol.priority) {
       if (targetCol.priority === issue.priority) return;
       void onUpdateIssue({
@@ -486,6 +598,9 @@ export function BoardView({
             onToggleStatusColumn={toggleStatusColumn}
             autoDispatchOnMove={autoDispatchOnMove}
             onChangeAutoDispatchOnMove={setAutoDispatchOnMove}
+            workspaces={workspaces}
+            workspaceFilter={workspaceFilter}
+            onChangeWorkspaceFilter={onChangeWorkspaceFilter}
             agents={ade.agents}
             agentMap={agentMap}
             activeRunsByIssue={activeRunsByIssue}
@@ -495,6 +610,9 @@ export function BoardView({
             onSelectIssue={(id) => onSelectIssue(id)}
             onCreateIssue={(col) =>
               setCreateDefaults({
+                workspaceId:
+                  col?.workspaceId ??
+                  (workspaceFilter !== "all" ? workspaceFilter : undefined),
                 status: col?.status ?? "todo",
                 priority: col?.priority ?? "medium",
                 assigneeType: col?.assigneeType,
@@ -516,6 +634,12 @@ export function BoardView({
               <div className="w-[272px] overflow-hidden rounded-lg border border-sky-500/45 bg-zinc-950/95 opacity-95 shadow-2xl">
                 <SidebarIssueRowContent
                   issue={draggingIssue}
+                  workspace={
+                    draggingIssue.workspaceId
+                      ? workspaceMap.get(draggingIssue.workspaceId)
+                      : undefined
+                  }
+                  showWorkspaceBadge={showWorkspaceBadge}
                   agentMap={agentMap}
                   activeRun={activeRunsByIssue.get(draggingIssue.id)}
                   runCount={runCountByIssue.get(draggingIssue.id) ?? 0}
@@ -535,6 +659,7 @@ export function BoardView({
           <IssuePeek
             variant="embedded"
             issue={selectedIssue}
+            workspaces={workspaces}
             agents={ade.agents}
             runtimes={ade.runtimes}
             runs={ade.runs}
@@ -564,13 +689,17 @@ export function BoardView({
               </p>
             </div>
             <div className="flex items-center gap-2">
-              {(search || priorityFilter !== "all" || assigneeFilter !== "all") && (
+              {(search ||
+                priorityFilter !== "all" ||
+                assigneeFilter !== "all" ||
+                workspaceFilter !== "all") && (
                 <button
                   type="button"
                   onClick={() => {
                     setSearch("");
                     setPriorityFilter("all");
                     setAssigneeFilter("all");
+                    onChangeWorkspaceFilter("all");
                   }}
                   className="rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-300 ring-1 ring-zinc-800 transition hover:bg-zinc-800"
                 >
@@ -579,7 +708,13 @@ export function BoardView({
               )}
               <button
                 type="button"
-                onClick={() => setCreateDefaults({ status: "todo" })}
+                onClick={() =>
+                  setCreateDefaults({
+                    workspaceId:
+                      workspaceFilter !== "all" ? workspaceFilter : undefined,
+                    status: "todo",
+                  })
+                }
                 className="flex items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400"
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -592,6 +727,7 @@ export function BoardView({
         {/* Create Issue Modal */}
         {createDefaults && (
           <CreateIssueModal
+            workspaces={workspaces}
             agents={ade.agents}
             runtimes={ade.runtimes}
             presetLabels={projectConfig?.presetLabels}
@@ -725,14 +861,15 @@ export function BoardView({
             )}
 
             {/* Group By */}
-            {!showArchived && viewMode === "board" && (
+            {!showArchived && (
               <select
                 value={groupBy}
                 onChange={(e) => setGroupBy(e.target.value as GroupByMode)}
                 className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-xs text-zinc-300 outline-none focus:border-sky-500"
-                title="看板分组维度"
+                title="分组维度"
               >
                 <option value="status">按状态分组</option>
+                <option value="project">按项目分组</option>
                 <option value="assignee">按 Agent / 负责人</option>
                 <option value="priority">按优先级分组</option>
               </select>
@@ -851,6 +988,7 @@ export function BoardView({
                       <div className="grid grid-cols-2 gap-1.5 text-xs">
                         {(
                           [
+                            ["workspace", "所属项目"],
                             ["priority", "优先级"],
                             ["assignee", "负责人"],
                             ["labels", "标签"],
@@ -886,7 +1024,13 @@ export function BoardView({
             {/* New Issue CTA */}
             <button
               type="button"
-              onClick={() => setCreateDefaults({ status: "todo" })}
+              onClick={() =>
+                setCreateDefaults({
+                  workspaceId:
+                    workspaceFilter !== "all" ? workspaceFilter : undefined,
+                  status: "todo",
+                })
+              }
               title="新建 Issue (快捷键 C)"
               className="flex items-center gap-1.5 rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-sky-400"
             >
@@ -895,6 +1039,72 @@ export function BoardView({
             </button>
           </div>
         </div>
+
+        {/* Project Filter Pill Bar */}
+        {workspaces.length > 0 && (
+          <div className="flex items-center justify-between gap-2 border-b border-zinc-800/70 bg-zinc-950/60 px-4 py-1.5">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
+              <button
+                type="button"
+                onClick={() => onChangeWorkspaceFilter("all")}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                  workspaceFilter === "all"
+                    ? "bg-zinc-800 text-zinc-100 ring-1 ring-zinc-700"
+                    : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+                }`}
+              >
+                <FolderGit2 className="h-3 w-3 text-zinc-400" />
+                <span>全部项目</span>
+                <span className="rounded bg-zinc-900/90 px-1 font-mono text-[10px] text-zinc-400">
+                  {ade.issues.filter((i) => Boolean(i.archived) === showArchived).length}
+                </span>
+              </button>
+
+              {workspaces.map((ws) => {
+                const active = workspaceFilter === ws.id;
+                const color = getWorkspaceColorMeta(ws.color);
+                const count = activeIssueCountByWorkspace.get(ws.id) ?? 0;
+                return (
+                  <button
+                    key={ws.id}
+                    type="button"
+                    onClick={() =>
+                      onChangeWorkspaceFilter(active ? "all" : ws.id)
+                    }
+                    title={`${ws.name} (${workspaceKindLabel(ws.target.kind)})`}
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                      active
+                        ? `${color.pill} ring-1`
+                        : "text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200"
+                    }`}
+                  >
+                    <span className={`h-1.5 w-1.5 rounded-full ${color.dot}`} />
+                    {ws.target.kind === "ssh" && (
+                      <Server className="h-2.5 w-2.5 opacity-75" />
+                    )}
+                    {ws.target.kind === "codex_cloud" && (
+                      <Cloud className="h-2.5 w-2.5 opacity-75" />
+                    )}
+                    <span className="max-w-36 truncate">{ws.name}</span>
+                    <span className="rounded bg-zinc-950/60 px-1 font-mono text-[10px] opacity-80">
+                      {count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {onOpenProjects && (
+              <button
+                type="button"
+                onClick={onOpenProjects}
+                className="shrink-0 rounded-md px-2 py-1 text-[11px] text-zinc-500 transition hover:bg-zinc-900 hover:text-sky-300"
+              >
+                管理项目 →
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Archived View OR Board Canvas OR List View */}
         {showArchived ? (
@@ -1018,6 +1228,8 @@ export function BoardView({
                     key={col.id}
                     column={col}
                     issues={colIssues}
+                    workspaceMap={workspaceMap}
+                    showWorkspaceBadge={showWorkspaceBadge}
                     agentMap={agentMap}
                     handoffAgent={handoffAgent}
                     activeRunsByIssue={activeRunsByIssue}
@@ -1029,6 +1241,11 @@ export function BoardView({
                     onSelectIssue={(id) => onSelectIssue(id)}
                     onCreateInColumn={(c) =>
                       setCreateDefaults({
+                        workspaceId:
+                          c.workspaceId ??
+                          (workspaceFilter !== "all"
+                            ? workspaceFilter
+                            : undefined),
                         status: c.status ?? "todo",
                         priority: c.priority ?? "medium",
                         assigneeType: c.assigneeType,
@@ -1052,6 +1269,12 @@ export function BoardView({
                 <div className="w-[276px] rotate-[1.5deg] opacity-95 shadow-2xl">
                   <BoardCardContent
                     issue={draggingIssue}
+                    workspace={
+                      draggingIssue.workspaceId
+                        ? workspaceMap.get(draggingIssue.workspaceId)
+                        : undefined
+                    }
+                    showWorkspaceBadge={showWorkspaceBadge}
                     agentMap={agentMap}
                     activeRun={activeRunsByIssue.get(draggingIssue.id)}
                     runCount={runCountByIssue.get(draggingIssue.id) ?? 0}
@@ -1064,35 +1287,59 @@ export function BoardView({
             </DragOverlay>
           </DndContext>
         ) : (
-          /* List View (compact grouped table) */
+          /* List View (compact grouped table honoring groupBy: status / project / assignee / priority) */
           <div className="min-h-0 flex-1 overflow-y-auto p-4">
             <div className="space-y-4">
-              {BUILT_IN_STATUS_ORDER.filter((s) =>
-                visibleStatuses.includes(s),
-              ).map((status) => {
-                const list = filteredIssues.filter((i) => i.status === status);
+              {columns.map((col) => {
+                const list = issuesByColumn.get(col.id) ?? [];
                 if (list.length === 0) return null;
+                const colAgent =
+                  col.assigneeType === "agent" && col.assigneeId
+                    ? agentMap.get(col.assigneeId)
+                    : undefined;
                 return (
                   <div
-                    key={status}
+                    key={col.id}
                     className="overflow-hidden rounded-xl border border-zinc-800/80 bg-zinc-900/35"
                   >
                     <div className="flex items-center justify-between border-b border-zinc-800/70 bg-zinc-900/60 px-3.5 py-2">
                       <div className="flex items-center gap-2">
-                        <StatusIcon status={status} />
+                        {col.status && <StatusIcon status={col.status} />}
+                        {col.priority && <PriorityIcon priority={col.priority} />}
+                        {col.workspace && (
+                          <span
+                            className={`h-2.5 w-2.5 rounded-full ${getWorkspaceColorMeta(col.workspace.color).dot}`}
+                          />
+                        )}
+                        {colAgent && <AgentAvatar agent={colAgent} size="xs" />}
+                        {col.assigneeType === "human" && <HumanAvatar size="xs" />}
                         <span className="text-xs font-semibold text-zinc-100">
-                          {STATUS_META[status].label}
+                          {col.title}
                         </span>
-                        <span className="text-[11px] text-zinc-500">
-                          {STATUS_META[status].zhLabel}
-                        </span>
+                        {col.subtitle && (
+                          <span className="text-[11px] text-zinc-500">
+                            {col.subtitle}
+                          </span>
+                        )}
                         <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
                           {list.length}
                         </span>
                       </div>
                       <button
                         type="button"
-                        onClick={() => setCreateDefaults({ status })}
+                        onClick={() =>
+                          setCreateDefaults({
+                            workspaceId:
+                              col.workspaceId ??
+                              (workspaceFilter !== "all"
+                                ? workspaceFilter
+                                : undefined),
+                            status: col.status ?? "todo",
+                            priority: col.priority ?? "medium",
+                            assigneeType: col.assigneeType,
+                            assigneeId: col.assigneeId,
+                          })
+                        }
                         className="rounded p-1 text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
                       >
                         <Plus className="h-3.5 w-3.5" />
@@ -1104,6 +1351,9 @@ export function BoardView({
                           issue.assigneeType === "agent" && issue.assigneeId
                             ? agentMap.get(issue.assigneeId)
                             : undefined;
+                        const issueWs = issue.workspaceId
+                          ? workspaceMap.get(issue.workspaceId)
+                          : undefined;
                         const activeRun = activeRunsByIssue.get(issue.id);
                         return (
                           <div
@@ -1117,10 +1367,23 @@ export function BoardView({
                             }`}
                           >
                             <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                              {groupBy !== "status" && (
+                                <StatusIcon status={issue.status} />
+                              )}
                               <PriorityIcon priority={issue.priority} />
                               <span className="shrink-0 font-mono text-[11px] text-zinc-500">
                                 {issue.identifier}
                               </span>
+                              {showWorkspaceBadge && issueWs && (
+                                <span
+                                  className={`inline-flex max-w-[112px] shrink-0 items-center gap-1 truncate rounded px-1.5 py-0.5 text-[10px] font-medium ring-1 ${getWorkspaceColorMeta(issueWs.color).pill}`}
+                                >
+                                  <span
+                                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${getWorkspaceColorMeta(issueWs.color).dot}`}
+                                  />
+                                  <span className="truncate">{issueWs.name}</span>
+                                </span>
+                              )}
                               <span className="truncate font-medium text-zinc-100">
                                 {issue.title}
                               </span>
@@ -1190,6 +1453,7 @@ export function BoardView({
       {selectedIssue && (
         <IssuePeek
           issue={selectedIssue}
+          workspaces={workspaces}
           agents={ade.agents}
           runtimes={ade.runtimes}
           runs={ade.runs}
@@ -1208,6 +1472,7 @@ export function BoardView({
       {/* Create Issue Modal */}
       {createDefaults && (
         <CreateIssueModal
+          workspaces={workspaces}
           agents={ade.agents}
           runtimes={ade.runtimes}
           presetLabels={projectConfig?.presetLabels}

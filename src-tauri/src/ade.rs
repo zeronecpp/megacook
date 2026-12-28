@@ -6,7 +6,7 @@ use crate::codex_app_server::{
     probe_codex_app_server_models, resolve_codex_app_server_spec, supervisor_verdict_output_schema,
     CodexAppServerClient,
 };
-use crate::models::{LogLine, WorkspaceSnapshot};
+use crate::models::{LogLine, WorkspaceSnapshot, WorkspaceTarget};
 use crate::project_config::{ProjectConfig, RuntimeOverridesConfig};
 use crate::workspace::{decode_lossy, silent_command};
 use serde::{Deserialize, Serialize};
@@ -304,6 +304,8 @@ pub struct IssueActivity {
 pub struct Issue {
     pub id: String,
     pub identifier: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
     pub title: String,
     pub description: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -381,6 +383,8 @@ pub struct RemoteDetachedRun {
 #[serde(rename_all = "camelCase")]
 pub struct AgentRun {
     pub run_id: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
     pub issue_id: String,
     pub issue_identifier: String,
     pub agent_id: String,
@@ -540,6 +544,8 @@ pub enum AdeStreamEvent {
 pub struct CreateIssueRequest {
     pub title: String,
     #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub attachments: Vec<ImageAttachment>,
@@ -559,6 +565,8 @@ pub struct CreateIssueRequest {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateIssueRequest {
     pub id: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
     pub title: Option<String>,
     pub description: Option<String>,
     #[serde(default)]
@@ -726,6 +734,104 @@ impl AdeManager {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    pub fn issue_workspace_id(&self, issue_id: &str) -> Option<String> {
+        let st = self.state.lock().ok()?;
+        st.issues
+            .iter()
+            .find(|i| i.id == issue_id)
+            .and_then(|i| i.workspace_id.clone())
+    }
+
+    /// One-time automatic migration from single-path + per-agent SSH/Cloud config
+    /// to multi-workspace registry + pure global Agent roles.
+    pub fn migrate_legacy_workspaces(&self, workspace_mgr: &crate::workspace::WorkspaceManager) {
+        let default_local_id = workspace_mgr.default_local_workspace_id();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut dirty = false;
+        let mut legacy_agent_ws: HashMap<String, String> = HashMap::new();
+
+        for agent in &mut st.agents {
+            if let Some(cloud) = active_codex_cloud(agent).cloned() {
+                if let Some(ws_id) = workspace_mgr.ensure_cloud_workspace(
+                    &agent.name,
+                    &cloud.env_id,
+                    &cloud.label,
+                ) {
+                    legacy_agent_ws.insert(agent.id.clone(), ws_id);
+                }
+                agent.codex_cloud = None;
+                dirty = true;
+            } else if let Some(ssh) = active_ssh(agent.ssh.as_ref()).cloned() {
+                if let Some(ws_id) = workspace_mgr.ensure_ssh_workspace(
+                    &agent.name,
+                    &ssh.host,
+                    &ssh.user,
+                    ssh.port,
+                    &ssh.identity_file,
+                    &ssh.remote_cwd,
+                ) {
+                    legacy_agent_ws.insert(agent.id.clone(), ws_id);
+                }
+                agent.ssh = None;
+                dirty = true;
+            } else if agent.ssh.is_some() || agent.codex_cloud.is_some() {
+                agent.ssh = None;
+                agent.codex_cloud = None;
+                dirty = true;
+            }
+        }
+
+        // Backfill Issue.workspace_id
+        let runs_snapshot = st.runs.clone();
+        for issue in &mut st.issues {
+            if issue
+                .workspace_id
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                let inferred = issue
+                    .assignee_id
+                    .as_deref()
+                    .and_then(|aid| legacy_agent_ws.get(aid).cloned())
+                    .or_else(|| {
+                        runs_snapshot
+                            .iter()
+                            .find(|r| r.issue_id == issue.id)
+                            .and_then(|r| legacy_agent_ws.get(&r.agent_id).cloned())
+                    })
+                    .unwrap_or_else(|| default_local_id.clone());
+                issue.workspace_id = Some(inferred);
+                dirty = true;
+            }
+        }
+
+        // Backfill AgentRun.workspace_id
+        let issue_ws_map: HashMap<String, String> = st
+            .issues
+            .iter()
+            .filter_map(|i| i.workspace_id.as_ref().map(|w| (i.id.clone(), w.clone())))
+            .collect();
+        for run in &mut st.runs {
+            if run
+                .workspace_id
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                let ws_id = issue_ws_map
+                    .get(&run.issue_id)
+                    .cloned()
+                    .or_else(|| legacy_agent_ws.get(&run.agent_id).cloned())
+                    .unwrap_or_else(|| default_local_id.clone());
+                run.workspace_id = Some(ws_id);
+                dirty = true;
+            }
+        }
+
+        if dirty {
+            let _ = save_persisted(&self.state_path, &st);
+        }
     }
 
     /// Re-attaches to any detached SSH remote runs that were still Running before app restart / PC shutdown.
@@ -920,10 +1026,13 @@ impl AdeManager {
                         );
                     }
                     QuotaWaitOutcome::ResumeNow => {
-                        let ws_snap = ws_mgr.snapshot_light();
-                        let runtimes = detect_local_runtimes(&manager.project_config().runtimes);
-                        let host_key = agent_host_key(&agent);
-                        let resume_sid = lookup_saved_session(&manager, &issue.id, &agent, &host_key);
+                        let ws_snap = ws_mgr.snapshot_light_for(issue.workspace_id.as_deref());
+                        let effective_agent =
+                            bind_agent_to_workspace(&agent, &ws_snap).unwrap_or(agent);
+                        let runtimes = detect_local_runtimes(&ws_snap.project_config.runtimes);
+                        let host_key = agent_host_key(&effective_agent);
+                        let resume_sid =
+                            lookup_saved_session(&manager, &issue.id, &effective_agent, &host_key);
                         let resume_prompt_override = if resume_sid.is_some() {
                             Some(QUOTA_RESUME_PROMPT.to_string())
                         } else {
@@ -935,7 +1044,7 @@ impl AdeManager {
                             ws_snap,
                             runtimes,
                             issue,
-                            agent,
+                            effective_agent,
                             run.run_id,
                             run.trigger,
                             None,
@@ -1220,19 +1329,35 @@ impl AdeManager {
             let mut assignee_type = req.assignee_type.clone();
             let mut assignee_id = req.assignee_id.clone();
 
-            // Apply column handoff if no explicit assignee was specified
+            // Apply column handoff if no explicit assignee was specified (only if compatible with workspace)
             if assignee_id.is_none() {
                 if let Some(handoff_agent) = st.handoffs.get(&status).cloned() {
-                    if st.agents.iter().any(|a| a.id == handoff_agent) {
+                    if st
+                        .agents
+                        .iter()
+                        .find(|a| a.id == handoff_agent)
+                        .is_some_and(|a| is_agent_compatible_with_workspace(a, workspace))
+                    {
                         assignee_type = Some("agent".into());
                         assignee_id = Some(handoff_agent);
                     }
                 }
             }
 
-            let issue_prefix = self.project_config().issue_prefix;
+            let issue_prefix = if !workspace.project_config.issue_prefix.trim().is_empty() {
+                workspace.project_config.issue_prefix.clone()
+            } else {
+                self.project_config().issue_prefix
+            };
             let identifier = format!("{}-{}", issue_prefix, seq);
             let id = format!("issue-{}-{}", seq, now);
+            let resolved_workspace_id = req
+                .workspace_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| workspace.workspace_id.clone());
 
             let mut activities = vec![IssueActivity {
                 id: format!("act-{}-1", now),
@@ -1274,6 +1399,7 @@ impl AdeManager {
             let issue = Issue {
                 id,
                 identifier,
+                workspace_id: Some(resolved_workspace_id),
                 title,
                 description: req.description,
                 attachments: req.attachments,
@@ -1338,6 +1464,25 @@ impl AdeManager {
 
             let old_status = issue.status.clone();
             let old_assignee_id = issue.assignee_id.clone();
+            let mut workspace_changed = false;
+
+            if let Some(next_ws_id) = req.workspace_id {
+                let clean_ws = next_ws_id.trim().to_string();
+                if !clean_ws.is_empty() && issue.workspace_id.as_deref() != Some(clean_ws.as_str()) {
+                    issue.workspace_id = Some(clean_ws);
+                    workspace_changed = true;
+                    issue.activities.push(IssueActivity {
+                        id: format!("act-{}-ws-{}", now, issue.activities.len() + 1),
+                        kind: "status_changed".into(),
+                        actor_name: "Developer".into(),
+                        summary: format!("归属项目切换为「{}」", workspace.workspace_name),
+                        from_status: None,
+                        to_status: None,
+                        handoff_agent_id: None,
+                        created_at_ms: now,
+                    });
+                }
+            }
 
             if let Some(title) = req.title {
                 let t = title.trim().to_string();
@@ -1498,6 +1643,10 @@ impl AdeManager {
 
             issue.updated_at_ms = now;
             let cloned = issue.clone();
+            if workspace_changed {
+                let iid = cloned.id.clone();
+                st.sessions.retain(|_, s| s.issue_id != iid);
+            }
 
             // Decide automatic Agent dispatch:
             // Backlog is a parking lot; moving from Backlog -> Todo/InProgress or handoff triggers agent.
@@ -1827,12 +1976,13 @@ impl AdeManager {
                 })
                 .ok_or_else(|| "请先为该 Issue 指派一个 Agent".to_string())?;
 
-            let agent = st
+            let raw_agent = st
                 .agents
                 .iter()
                 .find(|a| a.id == target_agent_id)
                 .cloned()
                 .ok_or_else(|| format!("未找到 Agent: {}", target_agent_id))?;
+            let agent = bind_agent_to_workspace(&raw_agent, workspace)?;
 
             let run_seq = st.next_run_seq;
             st.next_run_seq += 1;
@@ -1846,6 +1996,7 @@ impl AdeManager {
                     .supervisor_agent_id
                     .as_deref()
                     .and_then(|sid| st.agents.iter().find(|a| a.id == sid).cloned())
+                    .and_then(|sup| bind_agent_to_workspace(&sup, workspace).ok())
             } else {
                 None
             };
@@ -1909,6 +2060,10 @@ impl AdeManager {
 
             let run = AgentRun {
                 run_id: run_id.clone(),
+                workspace_id: issue
+                    .workspace_id
+                    .clone()
+                    .or_else(|| Some(workspace.workspace_id.clone())),
                 issue_id: issue.id.clone(),
                 issue_identifier: issue.identifier.clone(),
                 agent_id: agent.id.clone(),
@@ -2453,11 +2608,13 @@ fn codex_cloud_display_label(cloud: &CodexCloudConfig) -> String {
     }
 }
 
-/// Strips local-only flags that official `codex exec --cloud` rejects (per Codex 0.175+ spec).
+/// Remove local flags and raw effort overrides. Cloud receives one normalized --effort.
 fn strip_cloud_incompatible_flags(args: &[String]) -> Vec<String> {
     const VALUE_FLAGS: &[&str] = &[
         "-c",
         "--config",
+        "--effort",
+        "--service-tier",
         "--sandbox",
         "-s",
         "--ask-for-approval",
@@ -2508,6 +2665,68 @@ fn strip_cloud_incompatible_flags(args: &[String]) -> Vec<String> {
         i += 1;
     }
     out
+}
+
+pub(crate) fn is_agent_compatible_with_workspace(
+    agent: &AgentProfile,
+    workspace: &WorkspaceSnapshot,
+) -> bool {
+    match &workspace.workspace_target {
+        WorkspaceTarget::Local { .. } => true,
+        WorkspaceTarget::Ssh { .. } => true,
+        WorkspaceTarget::CodexCloud { .. } => agent.provider == AgentProvider::Codex,
+    }
+}
+
+/// Deep-module binding: projects a pure global Agent role onto the Issue's Workspace target.
+/// - Local workspace  -> runs locally on `workspace.project_root` (strips any legacy ssh/cloud)
+/// - SSH workspace    -> attaches the workspace's SSH host & `remote_cwd`
+/// - Cloud workspace  -> enforces `AgentProvider::Codex` and attaches the workspace's `env_id`
+pub(crate) fn bind_agent_to_workspace(
+    agent: &AgentProfile,
+    workspace: &WorkspaceSnapshot,
+) -> Result<AgentProfile, String> {
+    let mut effective = agent.clone();
+    match &workspace.workspace_target {
+        WorkspaceTarget::Local { .. } => {
+            effective.ssh = None;
+            effective.codex_cloud = None;
+            Ok(effective)
+        }
+        WorkspaceTarget::Ssh {
+            host,
+            user,
+            port,
+            identity_file,
+            remote_cwd,
+        } => {
+            effective.ssh = Some(SshTargetConfig {
+                enabled: true,
+                host: host.clone(),
+                user: user.clone(),
+                port: *port,
+                identity_file: identity_file.clone(),
+                remote_cwd: remote_cwd.clone(),
+            });
+            effective.codex_cloud = None;
+            Ok(effective)
+        }
+        WorkspaceTarget::CodexCloud { env_id, label } => {
+            if agent.provider != AgentProvider::Codex {
+                return Err(format!(
+                    "项目「{}」为 Codex Cloud 云端工作空间，仅支持 Codex 类型的 Agent（当前所选「{}」为 {:?}）",
+                    workspace.workspace_name, agent.name, agent.provider
+                ));
+            }
+            effective.ssh = None;
+            effective.codex_cloud = Some(CodexCloudConfig {
+                enabled: true,
+                env_id: env_id.clone(),
+                label: label.clone(),
+            });
+            Ok(effective)
+        }
+    }
 }
 
 fn agent_host_key(agent: &AgentProfile) -> String {
@@ -5393,6 +5612,7 @@ fn start_followup_supervised_run(
         let run_id = format!("arun-{}-{}", seq, now);
         let run = AgentRun {
             run_id: run_id.clone(),
+            workspace_id: issue.workspace_id.clone(),
             issue_id: issue.id.clone(),
             issue_identifier: issue.identifier.clone(),
             agent_id: agent.id.clone(),
@@ -7008,6 +7228,7 @@ fn build_standard_provider_args(
                 // Official OpenAI Codex Cloud (`codex exec --cloud` / `codex exec --cloud resume <uuid>`).
                 // Cloud container manages permissions itself; strip incompatible local flags and omit
                 // `--env` / `-m` on resume (enforced by Codex 0.175+ CLI).
+                let options = crate::codex_app_server::CodexTurnOptions::parse(&extra);
                 let cloud_extra = strip_cloud_incompatible_flags(&extra);
                 let resolved_env_id =
                     crate::codex_app_server::resolve_codex_cloud_env_id(&cloud.env_id);
@@ -7032,6 +7253,13 @@ fn build_standard_provider_args(
                     args.push("-m".to_string());
                     args.push(agent.model.clone());
                 }
+                // --cloud rejects -c overrides and --service-tier even on a new thread.
+                let effort_label = if let Some(effort) = options.effort {
+                    args.extend(["--effort".to_string(), effort.clone()]);
+                    format!(" --effort {}", effort)
+                } else {
+                    String::new()
+                };
                 for img in image_paths {
                     if !img.trim().is_empty() {
                         args.push("-i".to_string());
@@ -7071,9 +7299,13 @@ fn build_standard_provider_args(
                 } else {
                     model_preview(&agent.model)
                 };
+                let speed_note = if options.service_tier.is_some() {
+                    "（Cloud CLI 不支持指定速度，沿用云端设置）"
+                } else {
+                    ""
+                };
                 let preview = format!(
-                    "codex exec --cloud{}{}{}{} -",
-                    resume_label, env_label, json_label, m_label
+                    "codex exec --cloud{resume_label}{env_label}{json_label}{m_label}{effort_label} -{speed_note}"
                 );
                 (args, preview, protocol)
             } else {
@@ -8938,6 +9170,7 @@ fn seed_initial_state(project_cfg: &ProjectConfig) -> PersistedAdeState {
                 Issue {
                     id: format!("issue-{}-{}", seq, now),
                     identifier: identifier.clone(),
+                    workspace_id: None,
                     title: s.title.clone(),
                     description: s.description.clone(),
                     status: status.clone(),
@@ -8983,6 +9216,7 @@ fn seed_initial_state(project_cfg: &ProjectConfig) -> PersistedAdeState {
             Issue {
                 id: format!("issue-1-{}", now),
                 identifier: format!("{}-1", prefix),
+                workspace_id: None,
                 title: "梳理项目构建与自动化测试链路".into(),
                 description: "检查当前工作区的编译脚本与测试流程，确认无类型告警或构建问题，并输出可优化项。".into(),
                 status: IssueStatus::Todo,
@@ -9015,6 +9249,7 @@ fn seed_initial_state(project_cfg: &ProjectConfig) -> PersistedAdeState {
             Issue {
                 id: format!("issue-2-{}", now),
                 identifier: format!("{}-2", prefix),
+                workspace_id: None,
                 title: "代码质量与配置一致性巡检".into(),
                 description: "审查近期代码变更与配置文件一致性，汇总潜在边界风险与改进建议。".into(),
                 status: IssueStatus::Backlog,
@@ -13642,6 +13877,7 @@ Host dev-linux gpu-box
         let issue = Issue {
             id: "iss-1".into(),
             identifier: "TASK-1".into(),
+            workspace_id: None,
             title: "Test".into(),
             description: String::new(),
             status: IssueStatus::InReview,
@@ -13816,6 +14052,7 @@ Host dev-linux gpu-box
         let mut issue = Issue {
             id: "iss-1".into(),
             identifier: "TASK-1".into(),
+            workspace_id: None,
             title: "修复状态同步延迟".into(),
             description: "断线重连后客户端状态存在偏差".into(),
             status: IssueStatus::InProgress,
@@ -14019,7 +14256,7 @@ Host dev-linux gpu-box
             instructions: String::new(),
             model: "gpt-6.3-astra".into(),
             custom_command: String::new(),
-            extra_args: "-c model_reasoning_effort=high --sandbox workspace-write --full-auto --ephemeral --ask-for-approval never --color always".into(),
+            extra_args: "-c model_reasoning_effort=high -c service_tier=fast --sandbox workspace-write --full-auto --ephemeral --ask-for-approval never --color always".into(),
             auto_move_to_review: true,
             ssh: None,
             codex_cloud: Some(CodexCloudConfig {
@@ -14044,12 +14281,16 @@ Host dev-linux gpu-box
                 "--json",
                 "-m",
                 "gpt-6.3-astra",
+                "--effort",
+                "high",
                 "--color",
                 "always",
                 "-",
             ]
         );
         assert!(preview.contains("codex exec --cloud --env env_prod_ue5 --json"));
+        assert!(preview.contains("--effort high"));
+        assert!(preview.contains("沿用云端设置"));
         assert_eq!(agent_host_key(&agent), "cloud:env_prod_ue5");
 
         // 2. Resumed turn on Cloud env: MUST omit --env and -m per Codex 0.175+ CLI rules.
@@ -14067,6 +14308,8 @@ Host dev-linux gpu-box
                 "--cloud",
                 "resume",
                 "--json",
+                "--effort",
+                "high",
                 "--color",
                 "always",
                 "019d0000-1111-2222-3333-444455556666",
@@ -14075,6 +14318,15 @@ Host dev-linux gpu-box
         );
         assert!(!resume_args.iter().any(|a| a == "--env" || a == "-m"));
         assert!(resume_preview.contains("codex exec --cloud resume"));
+        assert!(resume_preview.contains("--effort high"));
+
+        for extra in [
+            "--effort=xhigh --service-tier fast -c model_reasoning_effort=low",
+            "--config=model_reasoning_effort=low --effort xhigh --service-tier=fast",
+        ] {
+            let (args, _, _) = build_standard_provider_args(&agent, split_shell_args(extra), None, &[]);
+            assert_eq!(&args[7..], ["--effort", "xhigh", "-"]);
+        }
 
         // 3. Default single Cloud env (empty env_id) omits --env and isolates under cloud:default.
         agent.codex_cloud = Some(CodexCloudConfig {
@@ -14617,5 +14869,90 @@ Host dev-linux gpu-box
             super::resolve_existing_runtime_path(&super::AgentProvider::Custom, &rts_stale, &cfg),
             Some(stale.to_string())
         );
+    }
+
+    #[test]
+    fn bind_agent_to_workspace_handles_local_ssh_and_codex_cloud_rules() {
+        let mk_agent = |provider: super::AgentProvider| super::AgentProfile {
+            id: "a1".into(),
+            name: "Worker".into(),
+            role: "Dev".into(),
+            provider,
+            avatar_color: "sky".into(),
+            instructions: String::new(),
+            model: String::new(),
+            custom_command: String::new(),
+            extra_args: String::new(),
+            auto_move_to_review: true,
+            ssh: None,
+            codex_cloud: None,
+            created_at_ms: 0,
+        };
+
+        let mut ws = crate::models::WorkspaceSnapshot {
+            workspace_id: "ws-1".into(),
+            workspace_name: "Demo".into(),
+            workspace_color: "sky".into(),
+            workspace_target: crate::models::WorkspaceTarget::Local {
+                root_path: r"D:\RepoA".into(),
+                ue_root_override: None,
+                project_config_path: None,
+            },
+            project_root: r"D:\RepoA".into(),
+            uproject_name: None,
+            ue_root: String::new(),
+            ue_auto_detected: false,
+            engine_association: None,
+            project_config_source: None,
+            project_config: crate::project_config::ProjectConfig::default(),
+            health: crate::models::WorkspaceHealth {
+                has_uproject: false,
+                has_unreal_editor: false,
+                has_ubt: false,
+                has_ts_package: false,
+                has_git: false,
+                has_svn: false,
+                editor_running: false,
+            },
+            git: crate::models::GitStatusInfo::default(),
+            svn: crate::models::SvnStatusInfo::default(),
+        };
+
+        // Local workspace accepts any global agent & clears ssh/cloud
+        let cursor_agent = mk_agent(super::AgentProvider::Cursor);
+        let bound_local = super::bind_agent_to_workspace(&cursor_agent, &ws).expect("local ok");
+        assert!(bound_local.ssh.is_none());
+        assert!(bound_local.codex_cloud.is_none());
+
+        // SSH workspace projects its SSH target onto any global agent
+        ws.workspace_target = crate::models::WorkspaceTarget::Ssh {
+            host: "dev-box".into(),
+            user: "ubuntu".into(),
+            port: Some(2222),
+            identity_file: String::new(),
+            remote_cwd: "/srv/app".into(),
+        };
+        let bound_ssh = super::bind_agent_to_workspace(&cursor_agent, &ws).expect("ssh ok");
+        let ssh = bound_ssh.ssh.expect("ssh attached");
+        assert!(ssh.enabled);
+        assert_eq!(ssh.host, "dev-box");
+        assert_eq!(ssh.port, Some(2222));
+        assert_eq!(ssh.remote_cwd, "/srv/app");
+
+        // Codex Cloud workspace rejects non-Codex agent and binds Codex agent
+        ws.workspace_target = crate::models::WorkspaceTarget::CodexCloud {
+            env_id: "env_123".into(),
+            label: "CloudBox".into(),
+        };
+        assert!(!super::is_agent_compatible_with_workspace(&cursor_agent, &ws));
+        assert!(super::bind_agent_to_workspace(&cursor_agent, &ws).is_err());
+
+        let codex_agent = mk_agent(super::AgentProvider::Codex);
+        assert!(super::is_agent_compatible_with_workspace(&codex_agent, &ws));
+        let bound_cloud = super::bind_agent_to_workspace(&codex_agent, &ws).expect("cloud ok");
+        let cloud = bound_cloud.codex_cloud.expect("cloud attached");
+        assert!(cloud.enabled);
+        assert_eq!(cloud.env_id, "env_123");
+        assert_eq!(cloud.label, "CloudBox");
     }
 }

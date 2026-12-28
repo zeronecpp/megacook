@@ -4,6 +4,54 @@ export interface WorkspaceConfig {
   projectConfigPath?: string | null;
 }
 
+export type WorkspaceTarget =
+  | {
+      kind: "local";
+      rootPath: string;
+      ueRootOverride?: string | null;
+      projectConfigPath?: string | null;
+    }
+  | {
+      kind: "ssh";
+      host: string;
+      user: string;
+      port?: number | null;
+      identityFile: string;
+      remoteCwd: string;
+    }
+  | {
+      kind: "codex_cloud";
+      envId: string;
+      label: string;
+    };
+
+export type WorkspaceKind = WorkspaceTarget["kind"];
+
+export interface WorkspaceEntry {
+  id: string;
+  name: string;
+  color: string;
+  pinned: boolean;
+  target: WorkspaceTarget;
+  createdAtMs: number;
+  lastUsedAtMs: number;
+}
+
+export interface WorkspaceListResponse {
+  activeWorkspaceId: string;
+  workspaces: WorkspaceEntry[];
+  snapshots: WorkspaceSnapshot[];
+}
+
+export interface SaveWorkspaceRequest {
+  id?: string | null;
+  name?: string | null;
+  color?: string | null;
+  pinned?: boolean | null;
+  target: WorkspaceTarget;
+  activate?: boolean;
+}
+
 export interface ProjectDefaultsConfig {
   coderName: string;
   coderRole: string;
@@ -116,6 +164,10 @@ export interface WorkspaceHealth {
 }
 
 export interface WorkspaceSnapshot {
+  workspaceId: string;
+  workspaceName: string;
+  workspaceColor: string;
+  workspaceTarget: WorkspaceTarget;
   projectRoot: string;
   uprojectName: string | null;
   ueRoot: string;
@@ -169,6 +221,7 @@ export interface TaskCatalogResponse {
 export interface RunTaskRequest {
   taskId: string;
   params: Record<string, string>;
+  workspaceId?: string | null;
 }
 
 export type TaskRunStatus =
@@ -187,6 +240,8 @@ export interface LogLine {
 
 export interface TaskRunSummary {
   runId: string;
+  workspaceId?: string | null;
+  workspaceName?: string | null;
   taskId: string;
   taskName: string;
   status: TaskRunStatus;
@@ -219,7 +274,7 @@ export type TaskStreamEvent =
 
 // ==================== ADE (Agent Development Environment) ====================
 
-export type AppSpace = "board" | "agents" | "workbench";
+export type AppSpace = "projects" | "board" | "agents" | "workbench";
 
 export type IssueStatus =
   | "backlog"
@@ -363,6 +418,7 @@ export interface IssueActivity {
 export interface Issue {
   id: string;
   identifier: string;
+  workspaceId?: string | null;
   title: string;
   description: string;
   status: IssueStatus;
@@ -417,6 +473,7 @@ export interface RemoteDetachedRun {
 
 export interface AgentRun {
   runId: string;
+  workspaceId?: string | null;
   issueId: string;
   issueIdentifier: string;
   agentId: string;
@@ -528,6 +585,7 @@ export type AdeStreamEvent =
 
 export interface CreateIssueRequest {
   title: string;
+  workspaceId?: string | null;
   description?: string;
   status?: IssueStatus;
   priority?: IssuePriority;
@@ -541,6 +599,7 @@ export interface CreateIssueRequest {
 
 export interface UpdateIssueRequest {
   id: string;
+  workspaceId?: string | null;
   title?: string;
   description?: string;
   status?: IssueStatus;

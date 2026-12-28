@@ -25,7 +25,8 @@ use crate::codex_app_server::{
 };
 use crate::catalog::{build_catalog, build_execution_plan};
 use crate::models::{
-    RunTaskRequest, TaskCatalogResponse, TaskRunSummary, WorkspaceConfig, WorkspaceSnapshot,
+    RunTaskRequest, SaveWorkspaceRequest, TaskCatalogResponse, TaskRunSummary, WorkspaceConfig,
+    WorkspaceListResponse, WorkspaceSnapshot,
 };
 use crate::runner::TaskRunner;
 use crate::workspace::{silent_command, WorkspaceManager};
@@ -40,12 +41,96 @@ struct AppState {
 }
 
 #[tauri::command]
-async fn get_workspace_snapshot(state: State<'_, AppState>) -> Result<WorkspaceSnapshot, String> {
+async fn list_workspaces(state: State<'_, AppState>) -> Result<WorkspaceListResponse, String> {
     let ws = state.workspace.clone();
     let ade = state.ade.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let snap = ws.snapshot();
+        let resp = ws.list_response(true);
+        if let Some(active) = resp
+            .snapshots
+            .iter()
+            .find(|s| s.workspace_id == resp.active_workspace_id)
+        {
+            ade.set_project_config(active.project_config.clone());
+        }
+        resp
+    })
+    .await
+    .map_err(|e| format!("读取工作空间列表失败: {}", e))
+}
+
+#[tauri::command]
+async fn save_workspace(
+    request: SaveWorkspaceRequest,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceListResponse, String> {
+    let ws = state.workspace.clone();
+    let ade = state.ade.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (_, resp) = ws.save_workspace(request)?;
+        if let Some(active) = resp
+            .snapshots
+            .iter()
+            .find(|s| s.workspace_id == resp.active_workspace_id)
+        {
+            ade.set_project_config(active.project_config.clone());
+        }
+        Ok(resp)
+    })
+    .await
+    .map_err(|e| format!("保存工作空间失败: {}", e))?
+}
+
+#[tauri::command]
+async fn delete_workspace(
+    workspace_id: String,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceListResponse, String> {
+    let ws = state.workspace.clone();
+    let ade = state.ade.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let resp = ws.delete_workspace(&workspace_id)?;
+        if let Some(active) = resp
+            .snapshots
+            .iter()
+            .find(|s| s.workspace_id == resp.active_workspace_id)
+        {
+            ade.set_project_config(active.project_config.clone());
+        }
+        Ok(resp)
+    })
+    .await
+    .map_err(|e| format!("删除工作空间失败: {}", e))?
+}
+
+#[tauri::command]
+async fn set_active_workspace(
+    workspace_id: String,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceSnapshot, String> {
+    let ws = state.workspace.clone();
+    let ade = state.ade.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let snap = ws.set_active_workspace(&workspace_id)?;
         ade.set_project_config(snap.project_config.clone());
+        Ok(snap)
+    })
+    .await
+    .map_err(|e| format!("切换活动工作空间失败: {}", e))?
+}
+
+#[tauri::command]
+async fn get_workspace_snapshot(
+    workspace_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceSnapshot, String> {
+    let ws = state.workspace.clone();
+    let ade = state.ade.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let snap = ws.snapshot_for(workspace_id.as_deref());
+        if workspace_id.is_none() || workspace_id.as_deref() == Some(ws.active_workspace_id().as_str()) {
+            ade.set_project_config(snap.project_config.clone());
+        }
         snap
     })
     .await
@@ -69,10 +154,19 @@ async fn update_workspace_config(
 }
 
 #[tauri::command]
-async fn list_tasks(state: State<'_, AppState>) -> Result<TaskCatalogResponse, String> {
+async fn list_tasks(
+    workspace_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<TaskCatalogResponse, String> {
     let ws = state.workspace.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let snapshot = ws.snapshot_light();
+        let snapshot = ws.snapshot_light_for(workspace_id.as_deref());
+        if !snapshot.workspace_target.is_local() {
+            return TaskCatalogResponse {
+                tasks: Vec::new(),
+                discovered_bats: Vec::new(),
+            };
+        }
         build_catalog(&snapshot)
     })
     .await
@@ -88,9 +182,12 @@ async fn run_task(
     let ws = state.workspace.clone();
     let runner = state.runner.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let snapshot = ws.snapshot_light();
+        let snapshot = ws.snapshot_light_for(request.workspace_id.as_deref());
+        if !snapshot.workspace_target.is_local() {
+            return Err("工程台任务仅支持本地目录工作空间".into());
+        }
         let plan = build_execution_plan(&request.task_id, &request.params, &snapshot)?;
-        runner.start_run(app, plan)
+        runner.start_run(app, snapshot.workspace_id, snapshot.workspace_name, plan)
     })
     .await
     .map_err(|e| format!("启动任务失败: {}", e))?
@@ -131,10 +228,11 @@ async fn preview_document(
     state: State<'_, AppState>,
     path: Option<String>,
     action: String,
+    workspace_id: Option<String>,
 ) -> Result<Option<document::Preview>, String> {
     let ws = state.workspace.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        document::handle(&app, &ws.project_root(), path.as_deref(), &action)
+        document::handle(&app, &ws.project_root_for(workspace_id.as_deref()), path.as_deref(), &action)
     }).await.map_err(|e| format!("读取文档失败: {e}"))?
 }
 
@@ -143,11 +241,12 @@ async fn open_workspace_file(
     path: String,
     line: Option<u32>,
     column: Option<u32>,
+    workspace_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let ws = state.workspace.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        file_open::open(&ws.project_root(), &path, line, column)
+        file_open::open(&ws.project_root_for(workspace_id.as_deref()), &path, line, column)
     })
     .await
     .map_err(|e| format!("打开文件失败: {}", e))?
@@ -206,7 +305,7 @@ async fn ade_create_issue(
     let ade = state.ade.clone();
     let ws = state.workspace.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let snap = ws.snapshot_light();
+        let snap = ws.snapshot_light_for(request.workspace_id.as_deref());
         ade.create_issue(&app, &snap, request)
     })
     .await
@@ -222,7 +321,11 @@ async fn ade_update_issue(
     let ade = state.ade.clone();
     let ws = state.workspace.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let snap = ws.snapshot_light();
+        let ws_id = request
+            .workspace_id
+            .clone()
+            .or_else(|| ade.issue_workspace_id(&request.id));
+        let snap = ws.snapshot_light_for(ws_id.as_deref());
         ade.update_issue(&app, &snap, request)
     })
     .await
@@ -262,7 +365,8 @@ async fn ade_add_comment(
     let ade = state.ade.clone();
     let ws = state.workspace.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let snap = ws.snapshot_light();
+        let ws_id = ade.issue_workspace_id(&request.issue_id);
+        let snap = ws.snapshot_light_for(ws_id.as_deref());
         ade.add_comment(&app, &snap, request)
     })
     .await
@@ -314,7 +418,8 @@ async fn ade_dispatch_agent(
     let ade = state.ade.clone();
     let ws = state.workspace.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let snap = ws.snapshot_light();
+        let ws_id = ade.issue_workspace_id(&request.issue_id);
+        let snap = ws.snapshot_light_for(ws_id.as_deref());
         ade.dispatch_agent(&app, &snap, request)
     })
     .await
@@ -370,10 +475,21 @@ async fn ade_read_image_attachment(
 }
 
 #[tauri::command]
-async fn ade_get_workspace_diff(state: State<'_, AppState>) -> Result<WorkspaceDiffInfo, String> {
+async fn ade_get_workspace_diff(
+    workspace_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<WorkspaceDiffInfo, String> {
     let ws = state.workspace.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let snap = ws.snapshot_light();
+        let snap = ws.snapshot_light_for(workspace_id.as_deref());
+        if !snap.workspace_target.is_local() {
+            return WorkspaceDiffInfo {
+                available: false,
+                branch: String::new(),
+                changed_files: Vec::new(),
+                diff_stat: String::new(),
+            };
+        }
         get_workspace_diff(&snap)
     })
     .await
@@ -383,11 +499,22 @@ async fn ade_get_workspace_diff(state: State<'_, AppState>) -> Result<WorkspaceD
 #[tauri::command]
 async fn ade_get_file_diff(
     path: String,
+    workspace_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<WorkspaceFileDiff, String> {
     let ws = state.workspace.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let snap = ws.snapshot_light();
+        let snap = ws.snapshot_light_for(workspace_id.as_deref());
+        if !snap.workspace_target.is_local() {
+            return WorkspaceFileDiff {
+                path,
+                available: false,
+                is_untracked: false,
+                is_binary: false,
+                truncated: false,
+                diff: String::new(),
+            };
+        }
         get_workspace_file_diff(&snap, &path)
     })
     .await
@@ -506,6 +633,7 @@ pub fn run() {
             let initial_project_config = workspace.snapshot_light().project_config;
             let runner = TaskRunner::new(config_dir.clone());
             let ade = AdeManager::new(config_dir, initial_project_config);
+            ade.migrate_legacy_workspaces(&workspace);
             ade.recover_detached_remote_runs(app.handle().clone());
             ade.recover_quota_waiting_runs(app.handle().clone(), workspace.clone());
 
@@ -517,6 +645,10 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            list_workspaces,
+            save_workspace,
+            delete_workspace,
+            set_active_workspace,
             get_workspace_snapshot,
             update_workspace_config,
             list_tasks,

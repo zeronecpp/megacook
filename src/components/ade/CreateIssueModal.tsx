@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Bot, Play, Plus, User, X } from "lucide-react";
 import type {
   AgentProfile,
@@ -7,7 +7,12 @@ import type {
   IssuePriority,
   IssueStatus,
   RuntimeInfo,
+  WorkspaceEntry,
 } from "../../types";
+import {
+  filterCompatibleAgents,
+  workspaceKindLabel,
+} from "../workspaceMeta";
 import {
   BUILT_IN_STATUS_ORDER,
   PRESET_LABELS,
@@ -27,8 +32,10 @@ import {
 interface CreateIssueModalProps {
   agents: AgentProfile[];
   runtimes: RuntimeInfo[];
+  workspaces: WorkspaceEntry[];
   presetLabels?: string[];
   defaults?: {
+    workspaceId?: string | null;
     status?: IssueStatus;
     priority?: IssuePriority;
     assigneeType?: "human" | "agent" | null;
@@ -38,15 +45,39 @@ interface CreateIssueModalProps {
   onCreate: (request: CreateIssueRequest) => Promise<void>;
 }
 
+const LAST_WORKSPACE_KEY = "megacook.lastCreateWorkspaceId";
+
 export function CreateIssueModal({
   agents,
   runtimes,
+  workspaces,
   presetLabels,
   defaults,
   onClose,
   onCreate,
 }: CreateIssueModalProps) {
   const effectiveLabels = presetLabels && presetLabels.length > 0 ? presetLabels : PRESET_LABELS;
+  const [workspaceId, setWorkspaceId] = useState<string>(() => {
+    if (defaults?.workspaceId && workspaces.some((w) => w.id === defaults.workspaceId)) {
+      return defaults.workspaceId;
+    }
+    try {
+      const saved = window.localStorage.getItem(LAST_WORKSPACE_KEY);
+      if (saved && workspaces.some((w) => w.id === saved)) return saved;
+    } catch {
+      // ignore
+    }
+    return workspaces[0]?.id ?? "";
+  });
+  const selectedWorkspace = useMemo(
+    () => workspaces.find((w) => w.id === workspaceId) ?? workspaces[0] ?? null,
+    [workspaces, workspaceId],
+  );
+  const compatibleAgents = useMemo(
+    () => filterCompatibleAgents(agents, selectedWorkspace),
+    [agents, selectedWorkspace],
+  );
+
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [status, setStatus] = useState<IssueStatus>(defaults?.status ?? "todo");
@@ -58,8 +89,19 @@ export function CreateIssueModal({
       return `agent:${defaults.assigneeId}`;
     }
     if (defaults?.assigneeType === "human") return "human:developer";
-    return agents[0] ? `agent:${agents[0].id}` : "";
+    return compatibleAgents[0] ? `agent:${compatibleAgents[0].id}` : "";
   });
+
+  useEffect(() => {
+    if (assigneeValue.startsWith("agent:")) {
+      const aid = assigneeValue.slice("agent:".length);
+      if (!compatibleAgents.some((a) => a.id === aid)) {
+        setAssigneeValue(
+          compatibleAgents[0] ? `agent:${compatibleAgents[0].id}` : "",
+        );
+      }
+    }
+  }, [compatibleAgents, assigneeValue]);
   const [selectedLabels, setSelectedLabels] = useState<string[]>([]);
   const [customLabel, setCustomLabel] = useState("");
   const [supervisorAgentId, setSupervisorAgentId] = useState<string>("");
@@ -116,8 +158,16 @@ export function CreateIssueModal({
         assigneeType = "human";
         assigneeId = "developer";
       }
+      if (workspaceId) {
+        try {
+          window.localStorage.setItem(LAST_WORKSPACE_KEY, workspaceId);
+        } catch {
+          // ignore
+        }
+      }
       await onCreate({
         title: title.trim(),
+        workspaceId: workspaceId || null,
         description: description.trim(),
         status,
         priority,
@@ -239,6 +289,30 @@ export function CreateIssueModal({
 
           {/* Properties Grid */}
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            {workspaces.length > 0 && (
+              <label className="space-y-1 sm:col-span-3">
+                <span className="text-[11px] text-zinc-400">
+                  所属项目 / 工作空间
+                </span>
+                <select
+                  value={workspaceId}
+                  onChange={(e) => setWorkspaceId(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-sky-500"
+                >
+                  {workspaces.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.target.kind === "codex_cloud"
+                        ? "☁ "
+                        : w.target.kind === "ssh"
+                          ? "🖥 "
+                          : "📁 "}
+                      {w.name} ({workspaceKindLabel(w.target.kind)})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
             <label className="space-y-1">
               <span className="text-[11px] text-zinc-400">状态</span>
               <select
@@ -278,8 +352,10 @@ export function CreateIssueModal({
               >
                 <option value="">未指派</option>
                 <option value="human:developer">Developer (我)</option>
-                {agents.map((a) => {
-                  const online = isRuntimeAvailable(a.provider);
+                {compatibleAgents.map((a) => {
+                  const online =
+                    selectedWorkspace?.target.kind !== "local" ||
+                    isRuntimeAvailable(a.provider);
                   return (
                     <option key={a.id} value={`agent:${a.id}`}>
                       🤖 {a.name} {online ? "" : "(离线)"}
@@ -299,13 +375,14 @@ export function CreateIssueModal({
                 className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-violet-500"
               >
                 <option value="">👤 人工（手动监控，兼容原工作流）</option>
-                {agents.map((a) => {
-                  const isSsh = Boolean(a.ssh?.enabled && a.ssh.host.trim());
-                  const online = isSsh || isRuntimeAvailable(a.provider);
+                {compatibleAgents.map((a) => {
+                  const online =
+                    selectedWorkspace?.target.kind !== "local" ||
+                    isRuntimeAvailable(a.provider);
                   return (
                     <option key={a.id} value={a.id}>
                       🤖 {a.name}
-                      {isSsh ? " (SSH)" : online ? "" : " (离线)"}
+                      {online ? "" : " (离线)"}
                     </option>
                   );
                 })}

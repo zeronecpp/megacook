@@ -6,7 +6,7 @@ import { workbenchApi } from "../../api/tauri";
 import { downloadLink, fileReference, type FileReference } from "./fileReference";
 
 const InsideLink = createContext(false);
-const LinkContext = createContext<Pick<MarkdownViewProps, "cloudRunId" | "onNavigate" | "onAnchor">>({});
+const LinkContext = createContext<Pick<MarkdownViewProps, "cloudRunId" | "workspaceId" | "onNavigate" | "onAnchor">>({});
 
 const REMARK_PLUGINS = [remarkGfm];
 
@@ -20,7 +20,7 @@ function FileButton({ file, children, className }: {
   children: ReactNode;
   className: string;
 }) {
-  const { cloudRunId, onNavigate } = useContext(LinkContext);
+  const { cloudRunId, workspaceId, onNavigate } = useContext(LinkContext);
   const [busy, setBusy] = useState(false);
   return (
     <button
@@ -31,7 +31,7 @@ function FileButton({ file, children, className }: {
         setBusy(true);
         try {
           if (onNavigate) onNavigate(file);
-          else await workbenchApi.openWorkspaceFile(file, cloudRunId);
+          else await workbenchApi.openWorkspaceFile(file, cloudRunId, workspaceId);
         } finally {
           setBusy(false);
         }
@@ -96,6 +96,7 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
 interface MarkdownViewProps {
   content: string;
   cloudRunId?: string;
+  workspaceId?: string | null;
   onNavigate?: (file: FileReference) => void;
   onAnchor?: (anchor: string) => void;
   className?: string;
@@ -270,13 +271,14 @@ const MARKDOWN_COMPONENTS: Components = {
 export const MarkdownView = memo(function MarkdownView({
   content,
   cloudRunId,
+  workspaceId,
   onNavigate,
   onAnchor,
   className = "",
 }: MarkdownViewProps) {
   const linkCtxValue = useMemo(
-    () => ({ cloudRunId, onNavigate, onAnchor }),
-    [cloudRunId, onNavigate, onAnchor],
+    () => ({ cloudRunId, workspaceId, onNavigate, onAnchor }),
+    [cloudRunId, workspaceId, onNavigate, onAnchor],
   );
 
   return (

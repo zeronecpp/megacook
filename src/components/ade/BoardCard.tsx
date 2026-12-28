@@ -3,22 +3,26 @@ import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import {
   Clock,
+  Cloud,
   Loader2,
   MessageSquare,
   Play,
+  Server,
   ShieldCheck,
   Square,
 } from "lucide-react";
-import type { AgentProfile, AgentRun, Issue } from "../../types";
+import type { AgentProfile, AgentRun, Issue, WorkspaceEntry } from "../../types";
 import {
   formatCountdownMs,
   formatRelativeTime,
   labelChipStyle,
 } from "./config";
 import { AgentAvatar, HumanAvatar, PriorityIcon } from "./Glyphs";
+import { getWorkspaceColorMeta } from "../workspaceMeta";
 
 export interface CardDisplayPrefs {
   priority: boolean;
+  workspace: boolean;
   description: boolean;
   labels: boolean;
   assignee: boolean;
@@ -27,6 +31,7 @@ export interface CardDisplayPrefs {
 
 export const DEFAULT_CARD_DISPLAY: CardDisplayPrefs = {
   priority: true,
+  workspace: true,
   description: false,
   labels: true,
   assignee: true,
@@ -35,6 +40,8 @@ export const DEFAULT_CARD_DISPLAY: CardDisplayPrefs = {
 
 interface BoardCardContentProps {
   issue: Issue;
+  workspace?: WorkspaceEntry;
+  showWorkspaceBadge?: boolean;
   agentMap: Map<string, AgentProfile>;
   activeRun?: AgentRun;
   runCount: number;
@@ -48,6 +55,8 @@ interface BoardCardContentProps {
 
 export const BoardCardContent = memo(function BoardCardContent({
   issue,
+  workspace,
+  showWorkspaceBadge = true,
   agentMap,
   activeRun,
   runCount,
@@ -84,13 +93,30 @@ export const BoardCardContent = memo(function BoardCardContent({
               : "border-zinc-800/90 bg-zinc-900/75 hover:border-zinc-700 hover:bg-zinc-900"
       }`}
     >
-      {/* Row 1: Priority + Identifier (left), Live Working / Quick Action (right) */}
+      {/* Row 1: Priority + Identifier + Project Badge (left), Live Working / Quick Action (right) */}
       <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5">
+        <div className="flex min-w-0 items-center gap-1.5">
           {displayPrefs.priority && <PriorityIcon priority={issue.priority} />}
-          <span className="font-mono text-[11px] font-medium text-zinc-400">
+          <span className="shrink-0 font-mono text-[11px] font-medium text-zinc-400">
             {issue.identifier}
           </span>
+          {displayPrefs.workspace && showWorkspaceBadge && workspace && (
+            <span
+              className={`inline-flex max-w-[116px] items-center gap-1 truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ring-1 ${getWorkspaceColorMeta(workspace.color).pill}`}
+              title={`归属项目: ${workspace.name}`}
+            >
+              {workspace.target.kind === "codex_cloud" ? (
+                <Cloud className="h-2.5 w-2.5 shrink-0" />
+              ) : workspace.target.kind === "ssh" ? (
+                <Server className="h-2.5 w-2.5 shrink-0" />
+              ) : (
+                <span
+                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${getWorkspaceColorMeta(workspace.color).dot}`}
+                />
+              )}
+              <span className="truncate">{workspace.name}</span>
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-1">

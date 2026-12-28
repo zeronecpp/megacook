@@ -21,12 +21,16 @@ import type {
   AgentRun,
   RuntimeUpdateInfo,
   TaskRunSummary,
+  WorkspaceEntry,
   WorkspaceSnapshot,
 } from "../types";
 import { isTauriRuntime } from "../api/tauri";
 
 interface TopBarProps {
   snapshot: WorkspaceSnapshot | null;
+  localWorkspaces?: WorkspaceEntry[];
+  activeWorkspaceId?: string | null;
+  onSelectLocalWorkspace?: (workspaceId: string) => void;
   refreshing: boolean;
   activeTaskRuns: TaskRunSummary[];
   activeAgentRuns: AgentRun[];
@@ -47,6 +51,9 @@ interface TopBarProps {
 
 export function TopBar({
   snapshot,
+  localWorkspaces = [],
+  activeWorkspaceId,
+  onSelectLocalWorkspace,
   refreshing,
   activeTaskRuns,
   activeAgentRuns,
@@ -165,6 +172,20 @@ export function TopBar({
             <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-sky-300 ring-1 ring-sky-500/30">
               ADE
             </span>
+            {localWorkspaces.length > 1 && onSelectLocalWorkspace && (
+              <select
+                value={activeWorkspaceId ?? snapshot?.workspaceId ?? localWorkspaces[0]?.id ?? ""}
+                onChange={(e) => onSelectLocalWorkspace(e.target.value)}
+                title="切换当前工具栏与工程面板对应的本地工作空间"
+                className="max-w-40 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-zinc-200 outline-none focus:border-sky-500"
+              >
+                {localWorkspaces.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name}
+                  </option>
+                ))}
+              </select>
+            )}
             {!isTauriRuntime() && (
               <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300 ring-1 ring-amber-500/30">
                 浏览器预览

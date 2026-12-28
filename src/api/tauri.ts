@@ -6,14 +6,17 @@ import type { FileReference } from "../components/ade/fileReference";
 import type {
   ProjectConfig,
   RunTaskRequest,
+  SaveWorkspaceRequest,
   TaskCatalogResponse,
   TaskRunSummary,
   TaskStreamEvent,
   WorkspaceConfig,
+  WorkspaceEntry,
+  WorkspaceListResponse,
   WorkspaceSnapshot,
 } from "../types";
 
-export type ViewerTarget = FileReference & { runId?: string };
+export type ViewerTarget = FileReference & { runId?: string; workspaceId?: string };
 export interface Preview {
   name: string;
   size: number;
@@ -88,7 +91,29 @@ const mockProjectConfig: ProjectConfig = {
   customTasks: [],
 };
 
+const mockWorkspaces: WorkspaceEntry[] = [
+  {
+    id: "ws-default",
+    name: "MyProject",
+    color: "sky",
+    pinned: true,
+    target: {
+      kind: "local",
+      rootPath: "C:\\Projects\\MyProject",
+      ueRootOverride: null,
+      projectConfigPath: null,
+    },
+    createdAtMs: Date.now() - 86400_000,
+    lastUsedAtMs: Date.now(),
+  },
+];
+let mockActiveWorkspaceId = "ws-default";
+
 const mockSnapshot: WorkspaceSnapshot = {
+  workspaceId: "ws-default",
+  workspaceName: "MyProject",
+  workspaceColor: "sky",
+  workspaceTarget: mockWorkspaces[0].target,
   projectRoot: "C:\\Projects\\MyProject",
   uprojectName: "MyProject.uproject",
   ueRoot: "C:\\UnrealEngine",
@@ -235,9 +260,104 @@ function emitMock(evt: TaskStreamEvent) {
 
 // ---------- Unified Public API ----------
 export const workbenchApi = {
-  async getWorkspaceSnapshot(): Promise<WorkspaceSnapshot> {
-    if (!isTauriRuntime()) return structuredClone(mockSnapshot);
-    return invoke<WorkspaceSnapshot>("get_workspace_snapshot");
+  async listWorkspaces(): Promise<WorkspaceListResponse> {
+    if (!isTauriRuntime()) {
+      return {
+        activeWorkspaceId: mockActiveWorkspaceId,
+        workspaces: structuredClone(mockWorkspaces),
+        snapshots: mockWorkspaces.map((w) => ({
+          ...structuredClone(mockSnapshot),
+          workspaceId: w.id,
+          workspaceName: w.name,
+          workspaceColor: w.color,
+          workspaceTarget: structuredClone(w.target),
+          projectRoot: w.target.kind === "local" ? w.target.rootPath : "",
+        })),
+      };
+    }
+    return invoke<WorkspaceListResponse>("list_workspaces");
+  },
+
+  async saveWorkspace(request: SaveWorkspaceRequest): Promise<WorkspaceListResponse> {
+    if (!isTauriRuntime()) {
+      const now = Date.now();
+      const target = request.target;
+      const derivedName =
+        request.name?.trim() ||
+        (target.kind === "local"
+          ? target.rootPath.split(/[\\/]/).filter(Boolean).pop() || "本地项目"
+          : target.kind === "ssh"
+            ? target.host
+            : target.label || target.envId || "Codex Cloud");
+      if (request.id) {
+        const idx = mockWorkspaces.findIndex((w) => w.id === request.id);
+        if (idx >= 0) {
+          mockWorkspaces[idx] = {
+            ...mockWorkspaces[idx],
+            name: derivedName,
+            color: request.color || mockWorkspaces[idx].color,
+            pinned: request.pinned ?? mockWorkspaces[idx].pinned,
+            target,
+            lastUsedAtMs: now,
+          };
+          if (request.activate) mockActiveWorkspaceId = request.id;
+        }
+      } else {
+        const id = `ws-${mockWorkspaces.length + 1}-${now % 10000}`;
+        mockWorkspaces.push({
+          id,
+          name: derivedName,
+          color: request.color || "emerald",
+          pinned: request.pinned ?? false,
+          target,
+          createdAtMs: now,
+          lastUsedAtMs: now,
+        });
+        if (request.activate) mockActiveWorkspaceId = id;
+      }
+      return this.listWorkspaces();
+    }
+    return invoke<WorkspaceListResponse>("save_workspace", { request });
+  },
+
+  async deleteWorkspace(workspaceId: string): Promise<WorkspaceListResponse> {
+    if (!isTauriRuntime()) {
+      if (mockWorkspaces.length <= 1) throw new Error("至少保留一个项目");
+      const idx = mockWorkspaces.findIndex((w) => w.id === workspaceId);
+      if (idx >= 0) mockWorkspaces.splice(idx, 1);
+      if (mockActiveWorkspaceId === workspaceId) {
+        mockActiveWorkspaceId = mockWorkspaces[0].id;
+      }
+      return this.listWorkspaces();
+    }
+    return invoke<WorkspaceListResponse>("delete_workspace", { workspaceId });
+  },
+
+  async setActiveWorkspace(workspaceId: string): Promise<WorkspaceSnapshot> {
+    if (!isTauriRuntime()) {
+      mockActiveWorkspaceId = workspaceId;
+      return this.getWorkspaceSnapshot(workspaceId);
+    }
+    return invoke<WorkspaceSnapshot>("set_active_workspace", { workspaceId });
+  },
+
+  async getWorkspaceSnapshot(workspaceId?: string | null): Promise<WorkspaceSnapshot> {
+    if (!isTauriRuntime()) {
+      const target =
+        mockWorkspaces.find((w) => w.id === (workspaceId || mockActiveWorkspaceId)) ??
+        mockWorkspaces[0];
+      return {
+        ...structuredClone(mockSnapshot),
+        workspaceId: target.id,
+        workspaceName: target.name,
+        workspaceColor: target.color,
+        workspaceTarget: structuredClone(target.target),
+        projectRoot: target.target.kind === "local" ? target.target.rootPath : "",
+      };
+    }
+    return invoke<WorkspaceSnapshot>("get_workspace_snapshot", {
+      workspaceId: workspaceId ?? null,
+    });
   },
 
   async updateWorkspaceConfig(config: WorkspaceConfig): Promise<WorkspaceSnapshot> {
@@ -258,9 +378,11 @@ export const workbenchApi = {
     return invoke<WorkspaceSnapshot>("update_workspace_config", { config });
   },
 
-  async listTasks(): Promise<TaskCatalogResponse> {
+  async listTasks(workspaceId?: string | null): Promise<TaskCatalogResponse> {
     if (!isTauriRuntime()) return structuredClone(mockCatalog);
-    return invoke<TaskCatalogResponse>("list_tasks");
+    return invoke<TaskCatalogResponse>("list_tasks", {
+      workspaceId: workspaceId ?? null,
+    });
   },
 
   async runTask(request: RunTaskRequest): Promise<TaskRunSummary> {
@@ -334,6 +456,7 @@ export const workbenchApi = {
   async openWorkspaceFile(
     file: { path: string; line?: number; column?: number },
     cloudRunId?: string,
+    workspaceId?: string | null,
   ): Promise<void> {
     if (!isTauriRuntime()) {
       window.alert("请在 MegaCook 桌面端打开本地文件。");
@@ -341,9 +464,16 @@ export const workbenchApi = {
     }
     try {
       if (cloudRunId || /\.(?:md|markdown|mdown|mkd)$/i.test(file.path)) {
-        showDocument({ ...file, runId: cloudRunId });
+        showDocument({
+          ...file,
+          runId: cloudRunId,
+          workspaceId: workspaceId ?? undefined,
+        });
       } else {
-        await invoke<void>("open_workspace_file", { ...file });
+        await invoke<void>("open_workspace_file", {
+          ...file,
+          workspaceId: workspaceId ?? null,
+        });
       }
     } catch (error) {
       await message(String(error), { title: "无法打开文件", kind: "error" });
@@ -357,7 +487,9 @@ export const workbenchApi = {
       });
     }
     return invoke<Preview | null>("preview_document", {
-      path: target?.path ?? null, action: target ? "preview" : "pick",
+      path: target?.path ?? null,
+      action: target ? "preview" : "pick",
+      workspaceId: target?.workspaceId ?? null,
     });
   },
 

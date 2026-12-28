@@ -16,6 +16,7 @@ import { workbenchApi } from "../../api/tauri";
 import type { WorkspaceDiffInfo, WorkspaceFileDiff } from "../../types";
 
 interface IssueDiffViewProps {
+  workspaceId?: string | null;
   diffInfo: WorkspaceDiffInfo | null;
   loading: boolean;
   issueChangedFiles: string[];
@@ -89,6 +90,7 @@ function parseUnifiedDiff(raw: string): ParsedDiffLine[] {
 }
 
 export function IssueDiffView({
+  workspaceId,
   diffInfo,
   loading,
   issueChangedFiles,
@@ -144,14 +146,15 @@ export function IssueDiffView({
   // Load real single-file git diff on demand
   useEffect(() => {
     if (!selectedFile) return;
-    if (fileDiffCache[selectedFile]) return;
+    const cacheKey = `${workspaceId ?? ""}::${selectedFile}`;
+    if (fileDiffCache[cacheKey]) return;
     let cancelled = false;
     setLoadingFile(selectedFile);
     void adeApi
-      .getFileDiff(selectedFile)
+      .getFileDiff(selectedFile, workspaceId)
       .then((res) => {
         if (!cancelled) {
-          setFileDiffCache((prev) => ({ ...prev, [selectedFile]: res }));
+          setFileDiffCache((prev) => ({ ...prev, [cacheKey]: res }));
         }
       })
       .finally(() => {
@@ -162,14 +165,16 @@ export function IssueDiffView({
     return () => {
       cancelled = true;
     };
-  }, [selectedFile, fileDiffCache]);
+  }, [selectedFile, workspaceId, fileDiffCache]);
 
   const handleFullRefresh = async () => {
     setFileDiffCache({});
     await onRefresh();
   };
 
-  const activeFileDiff = selectedFile ? fileDiffCache[selectedFile] ?? null : null;
+  const activeFileDiff = selectedFile
+    ? fileDiffCache[`${workspaceId ?? ""}::${selectedFile}`] ?? null
+    : null;
   const parsedLines = useMemo(
     () => (activeFileDiff?.diff ? parseUnifiedDiff(activeFileDiff.diff) : []),
     [activeFileDiff?.diff],
@@ -362,7 +367,13 @@ export function IssueDiffView({
                 </div>
                 <button
                   type="button"
-                  onClick={() => void workbenchApi.openWorkspaceFile({ path: selectedFile })}
+                  onClick={() =>
+                    void workbenchApi.openWorkspaceFile(
+                      { path: selectedFile },
+                      undefined,
+                      workspaceId,
+                    )
+                  }
                   title={selectedFile}
                   className="ml-auto inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] text-sky-400 transition hover:bg-zinc-800 hover:text-sky-300"
                 >

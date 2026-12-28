@@ -37,63 +37,58 @@ use crate::ade::{
 pub struct CodexAppServerLaunchSpec {
     pub program: String,
     pub args: Vec<String>,
-    pub desired_effort: Option<String>,
+    turn_options: CodexTurnOptions,
     pub preview: String,
 }
 
-/// Extracts an explicit reasoning effort override from `agent.extra_args`, supporting
-/// `-c model_reasoning_effort=...`, `--config model_reasoning_effort=...`, and `--effort ...`.
-pub fn extract_codex_reasoning_effort(extra_args: &str) -> Option<String> {
-    let tokens = split_shell_args(extra_args);
-    let mut found: Option<String> = None;
-    let mut i = 0;
-    while i < tokens.len() {
-        let tok = tokens[i].as_str();
-        if tok == "-c" || tok == "--config" {
-            if let Some(val) = tokens.get(i + 1) {
-                if let Some(effort) = parse_effort_kv(val) {
-                    found = Some(effort);
-                }
-                i += 2;
-                continue;
-            }
-        } else if let Some(rest) = tok
-            .strip_prefix("-c=")
-            .or_else(|| tok.strip_prefix("--config="))
-        {
-            if let Some(effort) = parse_effort_kv(rest) {
-                found = Some(effort);
-            }
-        } else if tok == "--effort" {
-            if let Some(val) = tokens.get(i + 1) {
-                let cleaned = val.trim().trim_matches(['"', '\'']).to_string();
-                if !cleaned.is_empty() {
-                    found = Some(cleaned);
-                }
-                i += 2;
-                continue;
-            }
-        } else if let Some(rest) = tok.strip_prefix("--effort=") {
-            let cleaned = rest.trim().trim_matches(['"', '\'']).to_string();
-            if !cleaned.is_empty() {
-                found = Some(cleaned);
-            }
-        }
-        i += 1;
-    }
-    found
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CodexTurnOptions {
+    pub effort: Option<String>,
+    pub service_tier: Option<String>,
 }
 
-fn parse_effort_kv(raw: &str) -> Option<String> {
-    let (k, v) = raw.split_once('=')?;
-    if k.trim() != "model_reasoning_effort" {
-        return None;
+impl CodexTurnOptions {
+    /// Dedicated flags take precedence over saved -c overrides, as in codex exec.
+    pub fn parse(tokens: &[String]) -> Self {
+        let mut config = Self::default();
+        let mut flags = Self::default();
+        let mut iter = tokens.iter();
+        while let Some(token) = iter.next() {
+            let (flag, inline) = token.split_once('=').map_or((token.as_str(), None), |(k, v)| (k, Some(v)));
+            if !matches!(flag, "-c" | "--config" | "--effort" | "--service-tier") {
+                continue;
+            }
+            let Some(raw) = inline.or_else(|| iter.next().map(String::as_str)) else {
+                break;
+            };
+            let (target, value) = match flag {
+                "--effort" => (&mut flags.effort, raw),
+                "--service-tier" => (&mut flags.service_tier, raw),
+                _ => match raw.split_once('=') {
+                    Some((key, v)) if key.trim() == "model_reasoning_effort" => (&mut config.effort, v),
+                    Some((key, v)) if key.trim() == "service_tier" => (&mut config.service_tier, v),
+                    _ => continue,
+                },
+            };
+            let value = value.trim().trim_matches(['"', '\'']);
+            if !value.is_empty() {
+                *target = Some(value.to_string());
+            }
+        }
+        let tier = flags.service_tier.or(config.service_tier);
+        Self {
+            effort: flags.effort.or(config.effort),
+            service_tier: tier.map(|t| if t == "fast" { "priority".into() } else { t }),
+        }
     }
-    let cleaned = v.trim().trim_matches(['"', '\'']).to_string();
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
+
+    fn apply(&self, params: &mut Value) {
+        if let Some(effort) = &self.effort {
+            params["effort"] = json!(effort);
+        }
+        if let Some(tier) = &self.service_tier {
+            params["serviceTier"] = json!(tier);
+        }
     }
 }
 
@@ -133,13 +128,16 @@ pub fn resolve_codex_app_server_spec(
     };
 
     let (program, args) = build_codex_app_server_command(&exe);
-    let desired_effort = extract_codex_reasoning_effort(&agent.extra_args);
+    let turn_options = CodexTurnOptions::parse(&split_shell_args(&agent.extra_args));
     let mut notes = Vec::new();
     if !agent.model.trim().is_empty() {
         notes.push(format!("model={}", agent.model.trim()));
     }
-    if let Some(ref eff) = desired_effort {
+    if let Some(ref eff) = turn_options.effort {
         notes.push(format!("effort={}", eff));
+    }
+    if let Some(ref tier) = turn_options.service_tier {
+        notes.push(format!("service_tier={}", tier));
     }
     let note_suffix = if notes.is_empty() {
         String::new()
@@ -149,7 +147,7 @@ pub fn resolve_codex_app_server_spec(
     Some(CodexAppServerLaunchSpec {
         program,
         args,
-        desired_effort,
+        turn_options,
         preview: format!("codex app-server --stdio{}", note_suffix),
     })
 }
@@ -815,7 +813,7 @@ pub struct CodexAppServerClient {
     pub session_id: String,
     pub resumed: bool,
     desired_model: String,
-    desired_effort: Option<String>,
+    turn_options: CodexTurnOptions,
     working_dir: std::path::PathBuf,
     last_rate_limits: Option<Value>,
     closed: bool,
@@ -906,7 +904,7 @@ impl CodexAppServerClient {
             session_id: String::new(),
             resumed: false,
             desired_model: desired_model.trim().to_string(),
-            desired_effort: spec.desired_effort.clone(),
+            turn_options: spec.turn_options.clone(),
             working_dir: working_dir.to_path_buf(),
             last_rate_limits: None,
             closed: false,
@@ -1242,9 +1240,7 @@ impl CodexAppServerClient {
         if !self.desired_model.is_empty() {
             start_params["model"] = json!(self.desired_model);
         }
-        if let Some(ref effort) = self.desired_effort {
-            start_params["effort"] = json!(effort);
-        }
+        self.turn_options.apply(&mut start_params);
         if let Some(schema) = output_schema {
             start_params["outputSchema"] = schema.clone();
         }
@@ -2248,6 +2244,9 @@ mod tests {
 
     #[test]
     fn extracts_codex_reasoning_effort_from_extra_args() {
+        let extract_codex_reasoning_effort = |args: &str| {
+            CodexTurnOptions::parse(&split_shell_args(args)).effort
+        };
         assert_eq!(
             extract_codex_reasoning_effort("-c model_reasoning_effort=medium").as_deref(),
             Some("medium")
@@ -2264,6 +2263,22 @@ mod tests {
             extract_codex_reasoning_effort("-c foo=bar"),
             None
         );
+    }
+
+    #[test]
+    fn codex_turn_options_apply_explicit_overrides_only() {
+        for (args, expected) in [
+            ("--sandbox workspace-write", json!({})),
+            ("-c model_reasoning_effort=high -c service_tier=fast",
+             json!({"effort":"high","serviceTier":"priority"})),
+            ("--effort=xhigh --service-tier default --config=service_tier=priority -c model_reasoning_effort=low",
+             json!({"effort":"xhigh","serviceTier":"default"})),
+            ("--config service_tier=\"priority\"", json!({"serviceTier":"priority"})),
+        ] {
+            let mut params = json!({});
+            CodexTurnOptions::parse(&split_shell_args(args)).apply(&mut params);
+            assert_eq!(params, expected, "{args}");
+        }
     }
 
     #[test]

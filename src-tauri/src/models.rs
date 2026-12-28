@@ -11,6 +11,96 @@ pub struct WorkspaceConfig {
     pub project_config_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceTarget {
+    #[serde(rename_all = "camelCase")]
+    Local {
+        root_path: String,
+        #[serde(default)]
+        ue_root_override: Option<String>,
+        #[serde(default)]
+        project_config_path: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Ssh {
+        host: String,
+        #[serde(default)]
+        user: String,
+        #[serde(default)]
+        port: Option<u16>,
+        #[serde(default)]
+        identity_file: String,
+        #[serde(default)]
+        remote_cwd: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    CodexCloud {
+        #[serde(default)]
+        env_id: String,
+        #[serde(default)]
+        label: String,
+    },
+}
+
+impl WorkspaceTarget {
+    pub fn is_local(&self) -> bool {
+        matches!(self, WorkspaceTarget::Local { .. })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceEntry {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_workspace_color")]
+    pub color: String,
+    #[serde(default)]
+    pub pinned: bool,
+    pub target: WorkspaceTarget,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub last_used_at_ms: u64,
+}
+
+fn default_workspace_color() -> String {
+    "sky".into()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceRegistryState {
+    pub active_workspace_id: String,
+    #[serde(default)]
+    pub workspaces: Vec<WorkspaceEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceListResponse {
+    pub active_workspace_id: String,
+    pub workspaces: Vec<WorkspaceEntry>,
+    pub snapshots: Vec<WorkspaceSnapshot>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveWorkspaceRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    pub target: WorkspaceTarget,
+    #[serde(default)]
+    pub activate: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GitStatusInfo {
@@ -56,6 +146,10 @@ pub struct WorkspaceHealth {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceSnapshot {
+    pub workspace_id: String,
+    pub workspace_name: String,
+    pub workspace_color: String,
+    pub workspace_target: WorkspaceTarget,
     pub project_root: String,
     pub ue_root: String,
     pub ue_auto_detected: bool,
@@ -126,6 +220,8 @@ pub struct RunTaskRequest {
     pub task_id: String,
     #[serde(default)]
     pub params: HashMap<String, String>,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +247,10 @@ pub struct LogLine {
 #[serde(rename_all = "camelCase")]
 pub struct TaskRunSummary {
     pub run_id: String,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub workspace_name: Option<String>,
     pub task_id: String,
     pub task_name: String,
     pub status: TaskRunStatus,

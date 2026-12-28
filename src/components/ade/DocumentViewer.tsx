@@ -121,7 +121,7 @@ function Reader({ page, navigate }: { page: Page; navigate: (file: FileReference
         <div ref={scroller} className="min-w-0 flex-1 overflow-auto">
           {rendered ? (
             <article className="mc-reader mx-auto max-w-[880px] px-8 pt-6 pb-20 lg:px-14">
-              <MarkdownView content={doc.content ?? ""} cloudRunId={target.runId} onAnchor={anchor}
+              <MarkdownView content={doc.content ?? ""} cloudRunId={target.runId} workspaceId={target.workspaceId} onAnchor={anchor}
                 onNavigate={file => navigate(relativeFile(target.path, file))} />
             </article>
           ) : doc.kind === "image" ? (
@@ -228,7 +228,7 @@ export function DocumentViewer() {
         {page ? <Reader key={page.doc.path} page={page} navigate={file => {
           if (history.current.length >= 12) history.current.shift();
           history.current.push(page);
-          void load({ ...file, runId: page.target.runId });
+          void load({ ...file, runId: page.target.runId, workspaceId: page.target.workspaceId });
         }} /> : (
           <div className="grid flex-1 place-content-center justify-items-center gap-4 px-8 text-center text-sm">
             {busy ? <><Loader2 className="animate-spin text-sky-400" /><p>{cloud ? "正在获取云端文件…" : "正在读取文件…"}</p></> : <>

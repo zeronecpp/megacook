@@ -697,6 +697,7 @@ export const adeApi = {
       const issue: Issue = {
         id: `issue-${seq}-${now}`,
         identifier: `TASK-${seq}`,
+        workspaceId: request.workspaceId ?? "ws-default",
         title: request.title.trim(),
         description: request.description ?? "",
         status,
@@ -752,6 +753,9 @@ export const adeApi = {
       const oldStatus = issue.status;
       const oldAssignee = issue.assigneeId;
 
+      if (request.workspaceId !== undefined && request.workspaceId) {
+        issue.workspaceId = request.workspaceId;
+      }
       if (request.title !== undefined && request.title.trim()) {
         issue.title = request.title.trim();
       }
@@ -1169,7 +1173,7 @@ export const adeApi = {
     return promise;
   },
 
-  async getWorkspaceDiff(): Promise<WorkspaceDiffInfo> {
+  async getWorkspaceDiff(workspaceId?: string | null): Promise<WorkspaceDiffInfo> {
     if (!isTauriRuntime()) {
       return {
         available: true,
@@ -1182,10 +1186,15 @@ export const adeApi = {
           " src/sync/StateSync.ts    | 24 +++++++++++---\n src/ui/SummaryPanel.tsx  | 18 +++++++----\n 2 files changed, 29 insertions(+), 13 deletions(-)",
       };
     }
-    return invoke<WorkspaceDiffInfo>("ade_get_workspace_diff");
+    return invoke<WorkspaceDiffInfo>("ade_get_workspace_diff", {
+      workspaceId: workspaceId ?? null,
+    });
   },
 
-  async getFileDiff(path: string): Promise<WorkspaceFileDiff> {
+  async getFileDiff(
+    path: string,
+    workspaceId?: string | null,
+  ): Promise<WorkspaceFileDiff> {
     if (!isTauriRuntime()) {
       return {
         path,
@@ -1196,7 +1205,10 @@ export const adeApi = {
         diff: `--- a/${path}\n+++ b/${path}\n@@ -1,3 +1,4 @@\n // 预览模式模拟 Diff\n-const oldValue = 1;\n+const newValue = 2;\n+export { newValue };`,
       };
     }
-    return invoke<WorkspaceFileDiff>("ade_get_file_diff", { path });
+    return invoke<WorkspaceFileDiff>("ade_get_file_diff", {
+      path,
+      workspaceId: workspaceId ?? null,
+    });
   },
 
   async listProviderModels(

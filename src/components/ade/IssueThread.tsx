@@ -117,8 +117,10 @@ const ActivityRow = memo(function ActivityRow({
 const CommentCard = memo(function CommentCard({
   comment,
   agent,
+  workspaceId,
 }: {
   comment: IssueComment;
+  workspaceId: Issue["workspaceId"];
   agent: AgentProfile | undefined;
 }) {
   const isHuman = comment.authorType === "human";
@@ -154,7 +156,7 @@ const CommentCard = memo(function CommentCard({
       </div>
       {comment.body.trim() && (
         <div className="mt-2">
-          <MarkdownView content={comment.body} />
+          <MarkdownView content={comment.body} workspaceId={workspaceId} />
         </div>
       )}
       {(comment.attachments?.length ?? 0) > 0 && (
@@ -167,6 +169,7 @@ const CommentCard = memo(function CommentCard({
 });
 
 interface TurnCardProps {
+  workspaceId: Issue["workspaceId"];
   run: AgentRun;
   commentBody: string | undefined;
   runAgent: AgentProfile | undefined;
@@ -179,6 +182,7 @@ interface TurnCardProps {
 }
 
 const TurnCard = memo(function TurnCard({
+  workspaceId,
   run,
   commentBody,
   runAgent,
@@ -560,6 +564,7 @@ const TurnCard = memo(function TurnCard({
         {renderedBodyText ? (
           <MarkdownView
             content={renderedBodyText}
+            workspaceId={workspaceId}
             cloudRunId={run.transport === "codex_cloud" ? run.runId : undefined}
           />
         ) : run.status === "running" ? (
@@ -870,6 +875,7 @@ export const IssueThread = memo(function IssueThread({
                 <CommentCard
                   key={item.key}
                   comment={cmt}
+                  workspaceId={issue.workspaceId}
                   agent={cmtAgent}
                 />
               );
@@ -882,6 +888,7 @@ export const IssueThread = memo(function IssueThread({
                 key={item.key}
                 run={run}
                 commentBody={comment?.body}
+                workspaceId={issue.workspaceId}
                 runAgent={runAgent}
                 canRetry={!hasActiveRun && Boolean(runAgent)}
                 onRetryRun={onRetryRun}

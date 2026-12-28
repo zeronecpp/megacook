@@ -40,6 +40,7 @@ interface SettingsModalProps {
   initialTab?: SettingsTab;
   onClose: () => void;
   onSave: (config: WorkspaceConfig) => Promise<void>;
+  onOpenProjects?: () => void;
 }
 
 const CODE_SIZE_PRESETS = [12, 14, 16, 18];
@@ -49,6 +50,7 @@ export function SettingsModal({
   initialTab = "workspace",
   onClose,
   onSave,
+  onOpenProjects,
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [projectRoot, setProjectRoot] = useState(snapshot.projectRoot);
@@ -206,6 +208,26 @@ export function SettingsModal({
             className="flex min-h-0 flex-1 flex-col"
           >
             <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
+              {onOpenProjects && (
+                <div className="flex items-center justify-between gap-2 rounded-xl border border-sky-500/25 bg-sky-500/[0.06] px-3 py-2 text-xs text-zinc-300">
+                  <span>
+                    当前编辑默认本地工作空间
+                    {snapshot.workspaceName ? `「${snapshot.workspaceName}」` : ""}
+                    ；如需管理多项目、SSH 或 Codex Cloud，请前往项目视图。
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenProjects();
+                    }}
+                    className="shrink-0 rounded-md bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-300 ring-1 ring-sky-500/35 hover:bg-sky-500/25"
+                  >
+                    多项目管理 →
+                  </button>
+                </div>
+              )}
+
               {/* Project Root */}
               <div className="space-y-1.5">
                 <label className="text-xs font-medium text-zinc-300">

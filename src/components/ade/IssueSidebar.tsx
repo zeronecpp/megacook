@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useDraggable, useDroppable } from "@dnd-kit/core";
 import {
   Archive,
@@ -26,6 +26,7 @@ import type {
   Issue,
   IssuePriority,
   IssueStatus,
+  WorkspaceEntry,
 } from "../../types";
 import type { BoardColumnSpec } from "./BoardColumn";
 import {
@@ -38,9 +39,10 @@ import {
   labelChipStyle,
 } from "./config";
 import { AgentAvatar, HumanAvatar, PriorityIcon, StatusIcon } from "./Glyphs";
+import { getWorkspaceColorMeta } from "../workspaceMeta";
 
 export type BoardViewMode = "board" | "list" | "issue";
-export type BoardGroupByMode = "status" | "assignee" | "priority";
+export type BoardGroupByMode = "status" | "project" | "assignee" | "priority";
 
 const SIDEBAR_WIDTH_KEY = "megacook.issueSidebarWidth";
 const DEFAULT_SIDEBAR_WIDTH = 304;
@@ -64,6 +66,8 @@ function loadInitialSidebarWidth(): number {
 
 interface SidebarIssueRowProps {
   issue: Issue;
+  workspace?: WorkspaceEntry;
+  showWorkspaceBadge?: boolean;
   agentMap: Map<string, AgentProfile>;
   activeRun?: AgentRun;
   runCount: number;
@@ -78,6 +82,8 @@ interface SidebarIssueRowProps {
 
 export function SidebarIssueRowContent({
   issue,
+  workspace,
+  showWorkspaceBadge = true,
   agentMap,
   activeRun,
   runCount,
@@ -94,6 +100,7 @@ export function SidebarIssueRowContent({
       : undefined;
   const isWaitingQuota = activeRun?.status === "waiting_quota";
   const isWorking = Boolean(activeRun && !isWaitingQuota);
+  const wsColor = workspace ? getWorkspaceColorMeta(workspace.color) : null;
 
   return (
     <div
@@ -109,13 +116,22 @@ export function SidebarIssueRowContent({
               : "border-l-transparent hover:bg-zinc-900/75"
       }`}
     >
-      {/* Top Row: Priority + Identifier + Live Badge / Quick Action */}
+      {/* Top Row: Priority + Identifier + Workspace + Live Badge / Quick Action */}
       <div className="flex items-center justify-between gap-1.5">
         <div className="flex min-w-0 items-center gap-1.5">
           <PriorityIcon priority={issue.priority} className="h-3 w-3 shrink-0" />
           <span className="truncate font-mono text-[10.5px] font-medium text-zinc-400">
             {issue.identifier}
           </span>
+          {showWorkspaceBadge && workspace && wsColor && (
+            <span
+              className={`inline-flex max-w-[78px] items-center gap-1 truncate rounded px-1 py-0.2 text-[9px] font-medium ring-1 ${wsColor.pill}`}
+              title={`项目: ${workspace.name}`}
+            >
+              <span className={`h-1 w-1 shrink-0 rounded-full ${wsColor.dot}`} />
+              <span className="truncate">{workspace.name}</span>
+            </span>
+          )}
           {runCount > 0 && (
             <span className="rounded bg-zinc-800/80 px-1 py-0.2 font-mono text-[9px] text-zinc-500">
               {runCount}
@@ -251,6 +267,8 @@ function DraggableSidebarIssueRow(props: SidebarIssueRowProps) {
 interface SidebarGroupSectionProps {
   column: BoardColumnSpec;
   issues: Issue[];
+  workspaceMap?: Map<string, WorkspaceEntry>;
+  showWorkspaceBadge?: boolean;
   agentMap: Map<string, AgentProfile>;
   activeRunsByIssue: Map<string, AgentRun>;
   runCountByIssue: Map<string, number>;
@@ -268,6 +286,8 @@ interface SidebarGroupSectionProps {
 function SidebarGroupSection({
   column,
   issues,
+  workspaceMap,
+  showWorkspaceBadge,
   agentMap,
   activeRunsByIssue,
   runCountByIssue,
@@ -319,6 +339,11 @@ function SidebarGroupSection({
               className="h-3.5 w-3.5 shrink-0"
             />
           )}
+          {column.workspace && (
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${getWorkspaceColorMeta(column.workspace.color).dot}`}
+            />
+          )}
           {assigneeAgent && <AgentAvatar agent={assigneeAgent} size="xs" />}
           {column.assigneeType === "human" && <HumanAvatar size="xs" />}
           <span className="truncate text-[11px] font-semibold text-zinc-200">
@@ -368,6 +393,12 @@ function SidebarGroupSection({
               <DraggableSidebarIssueRow
                 key={issue.id}
                 issue={issue}
+                workspace={
+                  issue.workspaceId
+                    ? workspaceMap?.get(issue.workspaceId)
+                    : undefined
+                }
+                showWorkspaceBadge={showWorkspaceBadge}
                 agentMap={agentMap}
                 activeRun={activeRunsByIssue.get(issue.id)}
                 runCount={runCountByIssue.get(issue.id) ?? 0}
@@ -408,6 +439,9 @@ interface IssueSidebarProps {
   onToggleStatusColumn: (status: IssueStatus) => void;
   autoDispatchOnMove: boolean;
   onChangeAutoDispatchOnMove: (v: boolean) => void;
+  workspaces?: WorkspaceEntry[];
+  workspaceFilter?: string;
+  onChangeWorkspaceFilter?: (wsId: string) => void;
   agents: AgentProfile[];
   agentMap: Map<string, AgentProfile>;
   activeRunsByIssue: Map<string, AgentRun>;
@@ -445,6 +479,9 @@ export function IssueSidebar({
   onToggleStatusColumn,
   autoDispatchOnMove,
   onChangeAutoDispatchOnMove,
+  workspaces,
+  workspaceFilter,
+  onChangeWorkspaceFilter,
   agents,
   agentMap,
   activeRunsByIssue,
@@ -503,9 +540,19 @@ export function IssueSidebar({
     };
   }, [resizing]);
 
+  const workspaceMap = useMemo(
+    () => new Map((workspaces ?? []).map((w) => [w.id, w])),
+    [workspaces],
+  );
+  const showWorkspaceBadge =
+    (workspaces?.length ?? 0) > 1 &&
+    (workspaceFilter ?? "all") === "all" &&
+    groupBy !== "project";
+
   const hasActiveFilter =
     priorityFilter !== "all" ||
     assigneeFilter !== "all" ||
+    (workspaceFilter ?? "all") !== "all" ||
     groupBy !== "status" ||
     showArchived;
 
@@ -686,6 +733,25 @@ export function IssueSidebar({
               </button>
             </div>
 
+            {/* Workspace Filter */}
+            {workspaces && workspaces.length > 1 && onChangeWorkspaceFilter && (
+              <div className="space-y-1">
+                <label className="text-[10.5px] text-zinc-500">项目筛选</label>
+                <select
+                  value={workspaceFilter ?? "all"}
+                  onChange={(e) => onChangeWorkspaceFilter(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none focus:border-sky-500"
+                >
+                  <option value="all">全部项目</option>
+                  {workspaces.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
             {/* Group By */}
             {!showArchived && (
               <div className="space-y-1">
@@ -698,6 +764,7 @@ export function IssueSidebar({
                   className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1.5 text-xs text-zinc-200 outline-none focus:border-sky-500"
                 >
                   <option value="status">按状态分组</option>
+                  <option value="project">按项目分组</option>
                   <option value="assignee">按 Agent / 负责人</option>
                   <option value="priority">按优先级分组</option>
                 </select>
@@ -840,6 +907,12 @@ export function IssueSidebar({
                 <SidebarIssueRowContent
                   key={issue.id}
                   issue={issue}
+                  workspace={
+                    issue.workspaceId
+                      ? workspaceMap.get(issue.workspaceId)
+                      : undefined
+                  }
+                  showWorkspaceBadge={showWorkspaceBadge}
                   agentMap={agentMap}
                   activeRun={activeRunsByIssue.get(issue.id)}
                   runCount={runCountByIssue.get(issue.id) ?? 0}
@@ -859,6 +932,8 @@ export function IssueSidebar({
               key={col.id}
               column={col}
               issues={issuesByColumn.get(col.id) ?? []}
+              workspaceMap={workspaceMap}
+              showWorkspaceBadge={showWorkspaceBadge}
               agentMap={agentMap}
               activeRunsByIssue={activeRunsByIssue}
               runCountByIssue={runCountByIssue}

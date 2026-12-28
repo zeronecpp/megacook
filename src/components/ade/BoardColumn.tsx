@@ -4,13 +4,14 @@ import {
   SortableContext,
   verticalListSortingStrategy,
 } from "@dnd-kit/sortable";
-import { Archive, Plus, Sparkles, UserMinus } from "lucide-react";
+import { Archive, Cloud, FolderGit2, Plus, Server, Sparkles, UserMinus } from "lucide-react";
 import type {
   AgentProfile,
   AgentRun,
   Issue,
   IssuePriority,
   IssueStatus,
+  WorkspaceEntry,
 } from "../../types";
 import { STATUS_META } from "./config";
 import { AgentAvatar, HumanAvatar, PriorityIcon, StatusIcon } from "./Glyphs";
@@ -18,6 +19,7 @@ import {
   DraggableBoardCard,
   type CardDisplayPrefs,
 } from "./BoardCard";
+import { getWorkspaceColorMeta } from "../workspaceMeta";
 
 export interface BoardColumnSpec {
   id: string;
@@ -27,11 +29,15 @@ export interface BoardColumnSpec {
   priority?: IssuePriority;
   assigneeType?: "human" | "agent" | null;
   assigneeId?: string | null;
+  workspaceId?: string;
+  workspace?: WorkspaceEntry;
 }
 
 interface BoardColumnProps {
   column: BoardColumnSpec;
   issues: Issue[];
+  workspaceMap?: Map<string, WorkspaceEntry>;
+  showWorkspaceBadge?: boolean;
   agentMap: Map<string, AgentProfile>;
   handoffAgent?: AgentProfile;
   activeRunsByIssue: Map<string, AgentRun>;
@@ -50,6 +56,8 @@ interface BoardColumnProps {
 export const BoardColumn = memo(function BoardColumn({
   column,
   issues,
+  workspaceMap,
+  showWorkspaceBadge = true,
   agentMap,
   handoffAgent,
   activeRunsByIssue,
@@ -90,6 +98,18 @@ export const BoardColumn = memo(function BoardColumn({
             <StatusIcon status={column.status} className="h-3.5 w-3.5 shrink-0" />
           ) : column.priority ? (
             <PriorityIcon priority={column.priority} className="h-3.5 w-3.5 shrink-0" />
+          ) : column.workspace ? (
+            <span
+              className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded ring-1 ${getWorkspaceColorMeta(column.workspace.color).pill}`}
+            >
+              {column.workspace.target.kind === "codex_cloud" ? (
+                <Cloud className="h-2.5 w-2.5" />
+              ) : column.workspace.target.kind === "ssh" ? (
+                <Server className="h-2.5 w-2.5" />
+              ) : (
+                <FolderGit2 className="h-2.5 w-2.5" />
+              )}
+            </span>
           ) : columnAgent ? (
             <AgentAvatar agent={columnAgent} size="xs" />
           ) : column.assigneeType === "human" ? (
@@ -169,6 +189,10 @@ export const BoardColumn = memo(function BoardColumn({
               <DraggableBoardCard
                 key={issue.id}
                 issue={issue}
+                workspace={
+                  issue.workspaceId ? workspaceMap?.get(issue.workspaceId) : undefined
+                }
+                showWorkspaceBadge={showWorkspaceBadge && !column.workspaceId}
                 agentMap={agentMap}
                 activeRun={activeRunsByIssue.get(issue.id)}
                 runCount={runCountByIssue.get(issue.id) ?? 0}

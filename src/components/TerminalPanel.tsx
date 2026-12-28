@@ -176,6 +176,11 @@ export function TerminalPanel({
                   }`}
                 >
                   <StatusIcon status={run.status} />
+                  {run.workspaceName && (
+                    <span className="max-w-[72px] truncate rounded bg-zinc-950/70 px-1 py-0.2 text-[10px] text-zinc-400">
+                      {run.workspaceName}
+                    </span>
+                  )}
                   <span className="max-w-[140px] truncate font-medium">
                     {run.taskName}
                   </span>
@@ -205,6 +210,11 @@ export function TerminalPanel({
                 <span className="truncate text-xs font-semibold text-zinc-100">
                   {selectedRun.taskName}
                 </span>
+                {selectedRun.workspaceName && (
+                  <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-300">
+                    {selectedRun.workspaceName}
+                  </span>
+                )}
                 {statusBadge(selectedRun.status, selectedRun.exitCode)}
                 <span className="font-mono text-[11px] text-zinc-500">
                   {formatDuration(

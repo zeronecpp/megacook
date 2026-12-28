@@ -4,6 +4,7 @@ import { adeApi } from "./api/ade";
 import { workbenchApi } from "./api/tauri";
 import { AgentsView } from "./components/ade/AgentsView";
 import { BoardView } from "./components/ade/BoardView";
+import { ProjectsView } from "./components/ProjectsView";
 import { QuickActions } from "./components/QuickActions";
 import { SettingsModal } from "./components/SettingsModal";
 import { SpaceRail } from "./components/SpaceRail";
@@ -20,11 +21,13 @@ import type {
   IssueStatus,
   LogLine,
   SaveAgentRequest,
+  SaveWorkspaceRequest,
   TaskCatalogResponse,
   TaskRunSummary,
   TaskStreamEvent,
   UpdateIssueRequest,
   WorkspaceConfig,
+  WorkspaceListResponse,
   WorkspaceSnapshot,
 } from "./types";
 
@@ -46,7 +49,16 @@ export function App() {
   const [activeSpace, setActiveSpace] = useState<AppSpace>("board");
   const activeSpaceRef = useRef<AppSpace>(activeSpace);
   activeSpaceRef.current = activeSpace;
+  const [workspaceList, setWorkspaceList] = useState<WorkspaceListResponse>({
+    workspaces: [],
+    activeWorkspaceId: "",
+    snapshots: [],
+  });
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
+  const [boardWorkspaceFilter, setBoardWorkspaceFilter] = useState<string>("all");
+  const [pendingCreateWorkspaceId, setPendingCreateWorkspaceId] = useState<
+    string | null
+  >(null);
   const [catalog, setCatalog] = useState<TaskCatalogResponse>({
     tasks: [],
     discoveredBats: [],
@@ -92,12 +104,18 @@ export function App() {
   const refreshWorkspace = useCallback(async () => {
     setRefreshing(true);
     try {
-      const [ws, cat, adeSnap] = await Promise.all([
-        workbenchApi.getWorkspaceSnapshot(),
+      const [wsList, cat, adeSnap] = await Promise.all([
+        workbenchApi.listWorkspaces(),
         workbenchApi.listTasks(),
         adeApi.getSnapshot(),
       ]);
-      setSnapshot(ws);
+      setWorkspaceList(wsList);
+      const activeSnap =
+        wsList.snapshots.find((s) => s.workspaceId === wsList.activeWorkspaceId) ??
+        wsList.snapshots.find((s) => s.workspaceTarget?.kind === "local") ??
+        wsList.snapshots[0] ??
+        (await workbenchApi.getWorkspaceSnapshot());
+      setSnapshot(activeSnap);
       setCatalog(cat);
       setAde(adeSnap);
       return adeSnap;
@@ -173,11 +191,18 @@ export function App() {
             finishedTaskId === "svn-cleanup";
           setTimeout(() => {
             void workbenchApi
-              .getWorkspaceSnapshot()
-              .then((next) => {
-                setSnapshot(next);
-                if (isSvnTask && (next.svn.conflicts?.length ?? 0) > 0) {
-                  setSvnBannerDismissed(false);
+              .listWorkspaces()
+              .then((wsList) => {
+                setWorkspaceList(wsList);
+                const next =
+                  wsList.snapshots.find(
+                    (s) => s.workspaceId === wsList.activeWorkspaceId,
+                  ) ?? wsList.snapshots[0];
+                if (next) {
+                  setSnapshot(next);
+                  if (isSvnTask && (next.svn.conflicts?.length ?? 0) > 0) {
+                    setSvnBannerDismissed(false);
+                  }
                 }
               })
               .catch(() => {});
@@ -204,8 +229,15 @@ export function App() {
         if (evt.type === "runFinished") {
           setTimeout(() => {
             void workbenchApi
-              .getWorkspaceSnapshot()
-              .then(setSnapshot)
+              .listWorkspaces()
+              .then((wsList) => {
+                setWorkspaceList(wsList);
+                const next =
+                  wsList.snapshots.find(
+                    (s) => s.workspaceId === wsList.activeWorkspaceId,
+                  ) ?? wsList.snapshots[0];
+                if (next) setSnapshot(next);
+              })
               .catch(() => {});
           }, 400);
         }
@@ -264,13 +296,32 @@ export function App() {
     prevConflictKeyRef.current = svnConflictKey;
   }, [svnConflictKey]);
 
+  const workspaces = workspaceList.workspaces;
+  const localWorkspaces = useMemo(
+    () => workspaces.filter((w) => w.target.kind === "local"),
+    [workspaces],
+  );
+  const activeLocalWorkspaceId = useMemo(() => {
+    if (
+      workspaceList.activeWorkspaceId &&
+      localWorkspaces.some((w) => w.id === workspaceList.activeWorkspaceId)
+    ) {
+      return workspaceList.activeWorkspaceId;
+    }
+    return localWorkspaces[0]?.id ?? null;
+  }, [workspaceList.activeWorkspaceId, localWorkspaces]);
+
   // ---------- Workbench Handlers ----------
 
   const handleRunTask = useCallback(
     async (taskId: string, params: Record<string, string> = {}) => {
       setErrorBanner(null);
       try {
-        const started = await workbenchApi.runTask({ taskId, params });
+        const started = await workbenchApi.runTask({
+          taskId,
+          params,
+          workspaceId: activeLocalWorkspaceId,
+        });
         setSelectedRunId(started.runId);
         setRuns((prev) =>
           prev.some((r) => r.runId === started.runId) ? prev : [started, ...prev],
@@ -279,7 +330,7 @@ export function App() {
         setErrorBanner(String(err));
       }
     },
-    [],
+    [activeLocalWorkspaceId],
   );
 
   const handleCancelRun = useCallback(async (runId: string) => {
@@ -301,10 +352,86 @@ export function App() {
   }, [selectedRunId]);
 
   const handleSaveConfig = useCallback(async (config: WorkspaceConfig) => {
-    const next = await workbenchApi.updateWorkspaceConfig(config);
-    setSnapshot(next);
-    const nextCatalog = await workbenchApi.listTasks();
-    setCatalog(nextCatalog);
+    await workbenchApi.updateWorkspaceConfig(config);
+    await refreshWorkspace();
+  }, [refreshWorkspace]);
+
+  const handleSaveWorkspace = useCallback(
+    async (req: SaveWorkspaceRequest) => {
+      setErrorBanner(null);
+      try {
+        const wsList = await workbenchApi.saveWorkspace(req);
+        setWorkspaceList(wsList);
+        const activeSnap =
+          wsList.snapshots.find((s) => s.workspaceId === wsList.activeWorkspaceId) ??
+          wsList.snapshots[0] ??
+          null;
+        if (activeSnap) setSnapshot(activeSnap);
+        const nextCat = await workbenchApi.listTasks(
+          wsList.activeWorkspaceId ?? undefined,
+        );
+        setCatalog(nextCat);
+      } catch (err) {
+        setErrorBanner(String(err));
+        throw err;
+      }
+    },
+    [],
+  );
+
+  const handleDeleteWorkspace = useCallback(
+    async (workspaceId: string) => {
+      setErrorBanner(null);
+      try {
+        const wsList = await workbenchApi.deleteWorkspace(workspaceId);
+        setWorkspaceList(wsList);
+        setBoardWorkspaceFilter((prev) => (prev === workspaceId ? "all" : prev));
+        const activeSnap =
+          wsList.snapshots.find((s) => s.workspaceId === wsList.activeWorkspaceId) ??
+          wsList.snapshots[0] ??
+          null;
+        if (activeSnap) setSnapshot(activeSnap);
+        const nextCat = await workbenchApi.listTasks(
+          wsList.activeWorkspaceId ?? undefined,
+        );
+        setCatalog(nextCat);
+      } catch (err) {
+        setErrorBanner(String(err));
+      }
+    },
+    [],
+  );
+
+  const handleSelectActiveWorkspace = useCallback(async (workspaceId: string) => {
+    setErrorBanner(null);
+    try {
+      const nextSnap = await workbenchApi.setActiveWorkspace(workspaceId);
+      setSnapshot(nextSnap);
+      setWorkspaceList((prev) => ({
+        ...prev,
+        activeWorkspaceId: workspaceId,
+        snapshots: prev.snapshots.some((s) => s.workspaceId === nextSnap.workspaceId)
+          ? prev.snapshots.map((s) =>
+              s.workspaceId === nextSnap.workspaceId ? nextSnap : s,
+            )
+          : [...prev.snapshots, nextSnap],
+      }));
+      const nextCat = await workbenchApi.listTasks(workspaceId);
+      setCatalog(nextCat);
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  }, []);
+
+  const handleOpenBoardForWorkspace = useCallback((workspaceId: string) => {
+    setBoardWorkspaceFilter(workspaceId);
+    setActiveSpace("board");
+  }, []);
+
+  const handleCreateIssueInWorkspace = useCallback((workspaceId: string) => {
+    setBoardWorkspaceFilter(workspaceId);
+    setPendingCreateWorkspaceId(workspaceId);
+    setActiveSpace("board");
   }, []);
 
   const handleOpenFolder = useCallback(async (path: string) => {
@@ -434,10 +561,21 @@ export function App() {
     [],
   );
 
-  const handleJumpToIssue = useCallback((issueId: string) => {
-    setSelectedIssueId(issueId);
-    setActiveSpace("board");
-  }, []);
+  const handleJumpToIssue = useCallback(
+    (issueId: string) => {
+      const target = ade.issues.find((i) => i.id === issueId);
+      if (
+        target?.workspaceId &&
+        boardWorkspaceFilter !== "all" &&
+        boardWorkspaceFilter !== target.workspaceId
+      ) {
+        setBoardWorkspaceFilter("all");
+      }
+      setSelectedIssueId(issueId);
+      setActiveSpace("board");
+    },
+    [ade.issues, boardWorkspaceFilter],
+  );
 
   const handleInspectTaskRun = useCallback((runId: string) => {
     setSelectedRunId(runId);
@@ -449,6 +587,9 @@ export function App() {
     <div className="flex h-screen flex-col bg-zinc-950 text-zinc-100">
       <TopBar
         snapshot={snapshot}
+        localWorkspaces={localWorkspaces}
+        activeWorkspaceId={activeLocalWorkspaceId}
+        onSelectLocalWorkspace={(id) => void handleSelectActiveWorkspace(id)}
         refreshing={refreshing}
         activeTaskRuns={activeTaskRuns}
         activeAgentRuns={activeAgentRuns}
@@ -519,15 +660,40 @@ export function App() {
         <SpaceRail
           activeSpace={activeSpace}
           onSelectSpace={setActiveSpace}
+          workspaceCount={workspaces.length}
           activeAgentRunCount={activeAgentRuns.length}
           activeTaskRunCount={activeTaskRuns.length}
           onlineRuntimeCount={onlineRuntimeCount}
           onOpenSettings={() => setSettingsOpen(true)}
         />
 
+        {activeSpace === "projects" && (
+          <ProjectsView
+            workspaces={workspaces}
+            snapshots={workspaceList.snapshots}
+            activeWorkspaceId={workspaceList.activeWorkspaceId}
+            ade={ade}
+            refreshing={refreshing}
+            onRefresh={() => void refreshWorkspace()}
+            onSaveWorkspace={handleSaveWorkspace}
+            onDeleteWorkspace={handleDeleteWorkspace}
+            onActivateLocalWorkspace={handleSelectActiveWorkspace}
+            onOpenBoardForWorkspace={handleOpenBoardForWorkspace}
+            onOpenIssue={handleJumpToIssue}
+            onCreateIssueForWorkspace={handleCreateIssueInWorkspace}
+            onOpenFolder={(p) => void handleOpenFolder(p)}
+          />
+        )}
+
         {activeSpace === "board" && (
           <BoardView
             ade={ade}
+            workspaces={workspaces}
+            workspaceFilter={boardWorkspaceFilter}
+            onChangeWorkspaceFilter={setBoardWorkspaceFilter}
+            pendingCreateWorkspaceId={pendingCreateWorkspaceId}
+            onConsumePendingCreate={() => setPendingCreateWorkspaceId(null)}
+            onOpenProjects={() => setActiveSpace("projects")}
             projectConfig={snapshot?.projectConfig ?? null}
             selectedIssueId={selectedIssueId}
             onSelectIssue={setSelectedIssueId}
@@ -545,12 +711,14 @@ export function App() {
         {activeSpace === "agents" && (
           <AgentsView
             ade={ade}
+            workspaces={workspaces}
             refreshing={refreshing}
             onRefresh={() => void refreshWorkspace()}
             onSaveAgent={handleSaveAgent}
             onDeleteAgent={handleDeleteAgent}
             onSetHandoffs={handleSetHandoffs}
             onOpenIssue={handleJumpToIssue}
+            onOpenProjects={() => setActiveSpace("projects")}
           />
         )}
 
@@ -594,6 +762,7 @@ export function App() {
           snapshot={snapshot}
           onClose={() => setSettingsOpen(false)}
           onSave={handleSaveConfig}
+          onOpenProjects={() => setActiveSpace("projects")}
         />
       )}
     </div>

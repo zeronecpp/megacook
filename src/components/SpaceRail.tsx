@@ -1,9 +1,10 @@
-import { Bot, KanbanSquare, Settings, TerminalSquare } from "lucide-react";
+import { Bot, FolderKanban, KanbanSquare, Settings, TerminalSquare } from "lucide-react";
 import type { AppSpace } from "../types";
 
 interface SpaceRailProps {
   activeSpace: AppSpace;
   onSelectSpace: (space: AppSpace) => void;
+  workspaceCount: number;
   activeAgentRunCount: number;
   activeTaskRunCount: number;
   onlineRuntimeCount: number;
@@ -13,6 +14,7 @@ interface SpaceRailProps {
 export function SpaceRail({
   activeSpace,
   onSelectSpace,
+  workspaceCount,
   activeAgentRunCount,
   activeTaskRunCount,
   onlineRuntimeCount,
@@ -26,6 +28,12 @@ export function SpaceRail({
     badgePulse?: boolean;
     dot?: boolean;
   }> = [
+    {
+      key: "projects",
+      label: "项目",
+      icon: FolderKanban,
+      badge: workspaceCount > 1 ? workspaceCount : undefined,
+    },
     {
       key: "board",
       label: "看板",

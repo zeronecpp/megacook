@@ -29,6 +29,7 @@ const MAX_LOGS_PER_RUN: usize = 5000;
 struct ActiveControl {
     cancel_flag: Arc<AtomicBool>,
     current_pid: Arc<Mutex<Option<u32>>>,
+    workspace_id: String,
     conflict_group: Option<String>,
 }
 
@@ -63,7 +64,13 @@ impl TaskRunner {
             .unwrap_or_default()
     }
 
-    pub fn start_run(&self, app: AppHandle, plan: ExecutionPlan) -> Result<TaskRunSummary, String> {
+    pub fn start_run(
+        &self,
+        app: AppHandle,
+        workspace_id: String,
+        workspace_name: String,
+        plan: ExecutionPlan,
+    ) -> Result<TaskRunSummary, String> {
         let now = now_ms();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let current_pid: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
@@ -76,14 +83,16 @@ impl TaskRunner {
 
             if let Some(group) = &plan.conflict_group {
                 let conflict_exists = st.active.values().any(|ctrl| {
-                    ctrl.conflict_group
-                        .as_deref()
-                        .is_some_and(|active_g| groups_conflict(active_g, group))
+                    ctrl.workspace_id == workspace_id
+                        && ctrl
+                            .conflict_group
+                            .as_deref()
+                            .is_some_and(|active_g| groups_conflict(active_g, group))
                 });
                 if conflict_exists {
                     return Err(format!(
-                        "已有冲突任务正在运行（{}），请等待完成或先点击停止",
-                        group
+                        "项目「{}」已有冲突任务正在运行（{}），请等待完成或先点击停止",
+                        workspace_name, group
                     ));
                 }
             }
@@ -99,6 +108,8 @@ impl TaskRunner {
 
             let summary = TaskRunSummary {
                 run_id: run_id.clone(),
+                workspace_id: Some(workspace_id.clone()),
+                workspace_name: Some(workspace_name),
                 task_id: plan.task_id.clone(),
                 task_name: plan.task_name.clone(),
                 status: TaskRunStatus::Running,
@@ -121,6 +132,7 @@ impl TaskRunner {
                 ActiveControl {
                     cancel_flag: cancel_flag.clone(),
                     current_pid: current_pid.clone(),
+                    workspace_id,
                     conflict_group: plan.conflict_group.clone(),
                 },
             );
