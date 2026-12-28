@@ -18,6 +18,7 @@ import type {
   AppSpace,
   CreateIssueRequest,
   IssueStatus,
+  LogLine,
   SaveAgentRequest,
   TaskCatalogResponse,
   TaskRunSummary,
@@ -117,6 +118,19 @@ export function App() {
   useEffect(() => {
     let unlistenTask: (() => void) | undefined;
     let unlistenAde: (() => void) | undefined;
+    let adeLogFlushTimer: number | null = null;
+    const pendingAdeLogs = new Map<string, LogLine[]>();
+
+    const flushPendingAdeLogs = () => {
+      if (adeLogFlushTimer !== null) {
+        window.clearTimeout(adeLogFlushTimer);
+        adeLogFlushTimer = null;
+      }
+      if (pendingAdeLogs.size === 0) return;
+      const batch = new Map(pendingAdeLogs);
+      pendingAdeLogs.clear();
+      setAde((prev) => applyAdeLogBatch(prev, batch));
+    };
 
     const init = async () => {
       const initialAde = await refreshWorkspace();
@@ -172,6 +186,20 @@ export function App() {
       });
 
       unlistenAde = await adeApi.subscribeAdeEvents((evt: AdeStreamEvent) => {
+        if (evt.type === "runLogAppended") {
+          const bucket = pendingAdeLogs.get(evt.runId);
+          if (bucket) {
+            bucket.push(evt.line);
+          } else {
+            pendingAdeLogs.set(evt.runId, [evt.line]);
+          }
+          if (adeLogFlushTimer === null) {
+            adeLogFlushTimer = window.setTimeout(flushPendingAdeLogs, 64);
+          }
+          return;
+        }
+        // Flush queued log lines before any lifecycle/snapshot event to preserve strict ordering
+        flushPendingAdeLogs();
         setAde((prev) => applyAdeEvent(prev, evt));
         if (evt.type === "runFinished") {
           setTimeout(() => {
@@ -197,6 +225,9 @@ export function App() {
 
     void init();
     return () => {
+      if (adeLogFlushTimer !== null) {
+        window.clearTimeout(adeLogFlushTimer);
+      }
       unlistenTask?.();
       unlistenAde?.();
     };
@@ -615,6 +646,26 @@ function applyStreamEvent(
       );
     }
   }
+}
+
+function applyAdeLogBatch(
+  prev: AdeSnapshot,
+  batch: Map<string, LogLine[]>,
+): AdeSnapshot {
+  if (batch.size === 0) return prev;
+  let changed = false;
+  const nextRuns = prev.runs.map((r) => {
+    const incoming = batch.get(r.runId);
+    if (!incoming || incoming.length === 0) return r;
+    changed = true;
+    const total = r.logs.length + incoming.length;
+    const nextLogs =
+      total > 3000
+        ? [...r.logs.slice(Math.max(0, total - 3000)), ...incoming].slice(-3000)
+        : [...r.logs, ...incoming];
+    return { ...r, logs: nextLogs };
+  });
+  return changed ? { ...prev, runs: nextRuns } : prev;
 }
 
 function applyAdeEvent(prev: AdeSnapshot, evt: AdeStreamEvent): AdeSnapshot {

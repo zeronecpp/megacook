@@ -2538,6 +2538,7 @@ fn provider_supports_session_resume(provider: &AgentProvider) -> bool {
             | AgentProvider::Codebuddy
             | AgentProvider::Codex
             | AgentProvider::Gemini
+            | AgentProvider::Antigravity
     )
 }
 
@@ -3958,8 +3959,7 @@ impl LiveSessionClient {
     {
         match self {
             LiveSessionClient::Acp(c) => {
-                let effective = append_image_paths_to_prompt(prompt, image_paths);
-                c.run_prompt_turn(&effective, policy, cancel_flag, steer_rx, on_log)
+                c.run_prompt_turn(prompt, image_paths, policy, cancel_flag, steer_rx, on_log)
             }
             LiveSessionClient::CodexAppServer(c) => {
                 c.run_turn(
@@ -4079,6 +4079,28 @@ fn try_connect_local_live_session(
                     if readonly_mode { " · 只读模式" } else if client.resumed { " · 已续接会话" } else { "" }
                 ),
             );
+            if !readonly_mode && resume_session_id.is_some() && !client.resumed {
+                let reason = client
+                    .resume_fallback_reason
+                    .as_deref()
+                    .unwrap_or("未知原因");
+                push_agent_log(
+                    manager,
+                    app,
+                    run_id,
+                    seq,
+                    "system",
+                    format!(
+                        "⚠ 未能续接旧 ACP 会话（{}），已自动开启新会话并附带 Issue 上下文",
+                        reason
+                    ),
+                );
+                if let Ok(mut st) = manager.state.lock() {
+                    if let Some(r) = st.runs.iter_mut().find(|r| r.run_id == run_id) {
+                        r.resumed_session = false;
+                    }
+                }
+            }
             if !readonly_mode {
                 record_captured_session(
                     manager,
@@ -8284,7 +8306,7 @@ fn image_extension_for_mime(mime: &str) -> &'static str {
     }
 }
 
-fn mime_for_image_ext(ext: &str) -> &'static str {
+pub(crate) fn mime_for_image_ext(ext: &str) -> &'static str {
     match ext.to_ascii_lowercase().as_str() {
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
@@ -14197,7 +14219,8 @@ Host dev-linux gpu-box
         );
         assert!(preview.starts_with("agy -p --output-format stream-json --dangerously-skip-permissions"));
 
-        // 2. Conversation resume appends --conversation <id>
+        // 2. Conversation resume appends --conversation <id> and provider enables session resume
+        assert!(super::provider_supports_session_resume(&AgentProvider::Antigravity));
         let (resume_args, _, _) =
             build_standard_provider_args(&agy, Vec::new(), Some("conv-xyz-123"), &[]);
         assert!(resume_args.windows(2).any(|w| w == ["--conversation", "conv-xyz-123"]));

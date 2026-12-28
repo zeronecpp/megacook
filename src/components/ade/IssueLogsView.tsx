@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowDown,
@@ -16,7 +16,8 @@ import {
   Zap,
 } from "lucide-react";
 import type { AgentRun, LogLine } from "../../types";
-import { formatDurationMs, formatRelativeTime } from "./config";
+import { formatRelativeTime } from "./config";
+import { LiveElapsed } from "./LiveClock";
 
 export type LogFilterKind = "all" | "tools" | "errors" | "stdout";
 
@@ -57,14 +58,12 @@ interface IssueLogsViewProps {
   runs: AgentRun[];
   selectedRunId: string | null;
   onSelectRunId: (runId: string) => void;
-  nowTick: number;
 }
 
-export function IssueLogsView({
+export const IssueLogsView = memo(function IssueLogsView({
   runs,
   selectedRunId,
   onSelectRunId,
-  nowTick,
 }: IssueLogsViewProps) {
   const [filterKind, setFilterKind] = useState<LogFilterKind>("all");
   const [query, setQuery] = useState("");
@@ -186,14 +185,12 @@ export function IssueLogsView({
               {run.transport === "codex_cloud" && (
                 <Cloud className="h-2.5 w-2.5 text-indigo-300" />
               )}
-              <span className="font-mono text-[10px] opacity-70">
-                {formatDurationMs(
-                  run.startedAtMs,
-                  run.status === "running" || run.status === "waiting_quota"
-                    ? nowTick
-                    : run.endedAtMs,
-                )}
-              </span>
+              <LiveElapsed
+                startedAtMs={run.startedAtMs}
+                endedAtMs={run.endedAtMs}
+                active={run.status === "running" || run.status === "waiting_quota"}
+                className="font-mono text-[10px] opacity-70"
+              />
               {errCount > 0 && (
                 <span className="rounded bg-rose-500/20 px-1 font-mono text-[9.5px] text-rose-300">
                   {errCount}
@@ -332,4 +329,4 @@ export function IssueLogsView({
       </div>
     </div>
   );
-}
+});

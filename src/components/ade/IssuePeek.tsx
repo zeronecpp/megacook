@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
@@ -49,13 +49,13 @@ import {
   PRIORITY_META,
   PRIORITY_ORDER,
   STATUS_META,
-  formatDurationMs,
   labelChipStyle,
 } from "./config";
 import { AgentAvatar, StatusIcon } from "./Glyphs";
 import { IssueDiffView } from "./IssueDiffView";
 import { IssueLogsView } from "./IssueLogsView";
 import { IssueThread } from "./IssueThread";
+import { LiveElapsed } from "./LiveClock";
 import {
   AttachmentThumbnails,
   ImagePickButton,
@@ -130,6 +130,396 @@ function findMentionedAgentInText(
   return null;
 }
 
+function findSavedSessionForAgent(
+  issueId: string,
+  agent: AgentProfile | null,
+  sessions: AgentSessionRecord[],
+): AgentSessionRecord | null {
+  if (!agent || !providerSupportsSessionResume(agent.provider)) return null;
+  const hostKey = agentHostKey(agent);
+  return (
+    sessions.find(
+      (s) =>
+        s.issueId === issueId &&
+        s.agentId === agent.id &&
+        s.provider === agent.provider &&
+        s.hostKey === hostKey,
+    ) ?? null
+  );
+}
+
+interface IssueComposerProps {
+  issueId: string;
+  issueStatus: IssueStatus;
+  agents: AgentProfile[];
+  assignedAgent: AgentProfile | null;
+  sessions: AgentSessionRecord[];
+  activeRunId: string | null;
+  activeRunAgentName: string | null;
+  activeRunTransport?: AgentRun["transport"];
+  canLiveSteer: boolean;
+  onAddComment: (req: AddCommentRequest) => Promise<void>;
+  onSwitchToThread: () => void;
+}
+
+/**
+ * Isolated bottom comment/steer composer so typing keystrokes never triggers re-renders
+ * of IssuePeek, IssueThread, or historical MarkdownView blocks in long conversations.
+ */
+const IssueComposer = memo(function IssueComposer({
+  issueId,
+  issueStatus,
+  agents,
+  assignedAgent,
+  sessions,
+  activeRunId,
+  activeRunAgentName,
+  activeRunTransport,
+  canLiveSteer,
+  onAddComment,
+  onSwitchToThread,
+}: IssueComposerProps) {
+  const [commentBody, setCommentBody] = useState("");
+  const [commentAttachments, setCommentAttachments] = useState<ImageAttachment[]>([]);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const [draggingCommentImg, setDraggingCommentImg] = useState(false);
+  const [triggerAgentEnabled, setTriggerAgentEnabled] = useState(true);
+  const [preferFreshSession, setPreferFreshSession] = useState(false);
+  const [submittingComment, setSubmittingComment] = useState(false);
+
+  useEffect(() => {
+    setCommentAttachments([]);
+    setAttachmentError(null);
+    setTriggerAgentEnabled(true);
+    setPreferFreshSession(false);
+  }, [issueId]);
+
+  const deferredCommentBody = useDeferredValue(commentBody);
+  const commentRouting = useMemo(() => {
+    const trimmed = deferredCommentBody.trim();
+    const lower = trimmed.toLowerCase();
+    const isNoteSlash =
+      lower === "/note" ||
+      lower.startsWith("/note ") ||
+      lower.startsWith("/note\n");
+    const isFreshSlash =
+      lower === "/fresh" ||
+      lower.startsWith("/fresh ") ||
+      lower.startsWith("/fresh\n");
+    const mentioned = findMentionedAgentInText(trimmed, agents);
+    const targetAgent = mentioned ?? assignedAgent;
+    const reason: "mention" | "assignee" | null = mentioned
+      ? "mention"
+      : assignedAgent
+        ? "assignee"
+        : null;
+    const savedSession = findSavedSessionForAgent(issueId, targetAgent, sessions);
+    const willTrigger =
+      Boolean(targetAgent) && !isNoteSlash && triggerAgentEnabled;
+    const willFresh = isFreshSlash || preferFreshSession;
+    return {
+      isNoteSlash,
+      isFreshSlash,
+      targetAgent,
+      reason,
+      savedSession,
+      willTrigger,
+      willFresh,
+    };
+  }, [
+    deferredCommentBody,
+    agents,
+    assignedAgent,
+    sessions,
+    issueId,
+    triggerAgentEnabled,
+    preferFreshSession,
+  ]);
+
+  const handleUploadCommentFiles = async (files: File[]) => {
+    if (files.length === 0) return;
+    setAttachmentError(null);
+    try {
+      const saved = await uploadImageFiles(files);
+      if (saved.length > 0) {
+        setCommentAttachments((prev) => [...prev, ...saved]);
+      }
+    } catch (err) {
+      setAttachmentError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handlePostComment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = commentBody.trim();
+    if (!trimmed && commentAttachments.length === 0) return;
+    // Compute routing synchronously from live commentBody on submit so fast Ctrl+Enter never uses a stale deferred value
+    const lower = trimmed.toLowerCase();
+    const isNoteSlash =
+      lower === "/note" ||
+      lower.startsWith("/note ") ||
+      lower.startsWith("/note\n");
+    const isFreshSlash =
+      lower === "/fresh" ||
+      lower.startsWith("/fresh ") ||
+      lower.startsWith("/fresh\n");
+    const mentioned = findMentionedAgentInText(trimmed, agents);
+    const targetAgent = mentioned ?? assignedAgent;
+    const willTrigger =
+      Boolean(targetAgent) && !isNoteSlash && triggerAgentEnabled;
+    const willFresh = isFreshSlash || preferFreshSession;
+
+    setSubmittingComment(true);
+    setAttachmentError(null);
+    try {
+      if (canLiveSteer && activeRunId && !isNoteSlash) {
+        await adeApi.steerAgentRun(activeRunId, trimmed, commentAttachments);
+        await onAddComment({
+          issueId,
+          body: trimmed
+            ? `⚡ **[中途插话]** ${trimmed}`
+            : `⚡ **[中途插话]**（附带 ${commentAttachments.length} 张图片）`,
+          attachments: commentAttachments,
+          triggerAgent: false,
+        });
+        setCommentBody("");
+        setCommentAttachments([]);
+        onSwitchToThread();
+        return;
+      }
+
+      await onAddComment({
+        issueId,
+        body: trimmed,
+        attachments: commentAttachments,
+        triggerAgent: willTrigger,
+        targetAgentId: targetAgent?.id ?? null,
+        freshSession: willFresh,
+      });
+      setCommentBody("");
+      setCommentAttachments([]);
+      setPreferFreshSession(false);
+      onSwitchToThread();
+    } finally {
+      setSubmittingComment(false);
+    }
+  };
+
+  return (
+    <form
+      onSubmit={handlePostComment}
+      className="border-t border-zinc-800/80 bg-zinc-950 p-3"
+    >
+      {agents.length > 0 && (
+        <div className="mb-1.5 flex flex-wrap items-center gap-1">
+          <span className="text-[10px] text-zinc-500">@ 切换 Agent:</span>
+          {agents.map((a) => (
+            <button
+              key={a.id}
+              type="button"
+              onClick={() =>
+                setCommentBody((prev) =>
+                  prev ? `${prev} @${a.name} ` : `@${a.name} `,
+                )
+              }
+              className="rounded-md bg-zinc-900 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 ring-1 ring-zinc-800 transition hover:bg-sky-500/15 hover:text-sky-300 hover:ring-sky-500/35"
+            >
+              @{a.name}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {commentAttachments.length > 0 && (
+        <div className="mb-2">
+          <AttachmentThumbnails
+            attachments={commentAttachments}
+            onRemove={(id) =>
+              setCommentAttachments((prev) => prev.filter((a) => a.id !== id))
+            }
+            compact
+          />
+        </div>
+      )}
+
+      {attachmentError && (
+        <p className="mb-1.5 text-[11px] text-rose-400">{attachmentError}</p>
+      )}
+
+      <div
+        className={`flex items-end gap-2 rounded-xl transition ${
+          draggingCommentImg ? "ring-2 ring-sky-500/60" : ""
+        }`}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDraggingCommentImg(true);
+        }}
+        onDragLeave={() => setDraggingCommentImg(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDraggingCommentImg(false);
+          void handleUploadCommentFiles(extractDroppedImages(e));
+        }}
+      >
+        <textarea
+          rows={2}
+          value={commentBody}
+          onChange={(e) => setCommentBody(e.target.value)}
+          onPaste={(e) => {
+            const imgs = extractClipboardImages(e);
+            if (imgs.length > 0) {
+              e.preventDefault();
+              void handleUploadCommentFiles(imgs);
+            }
+          }}
+          onKeyDown={(e) => {
+            if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+              e.preventDefault();
+              void handlePostComment(e);
+            }
+          }}
+          placeholder={
+            canLiveSteer && activeRunId
+              ? activeRunTransport === "codex_app_server"
+                ? `⚡ Codex App Server 运行中：输入指令或 Ctrl+V 贴图即可原生 turn/steer 纠偏 ${activeRunAgentName ?? ""}（Ctrl+Enter 发送）...`
+                : `⚡ ACP 运行中：输入指令或 Ctrl+V 贴图即可中途插话纠偏 ${activeRunAgentName ?? ""}（Ctrl+Enter 发送）...`
+              : assignedAgent
+                ? `输入修改意见、追问或 Ctrl+V 贴图，发送后自动唤醒 ${assignedAgent.name}（/note 仅评论，/fresh 新会话，Ctrl+Enter 发送）...`
+                : "发表评论、Ctrl+V 贴图，或输入 @AgentName 唤醒对应 Agent 执行（Ctrl+Enter 发送）..."
+          }
+          className={`flex-1 resize-none rounded-xl border bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none ${
+            canLiveSteer && !commentRouting.isNoteSlash
+              ? "border-amber-500/45 focus:border-amber-400"
+              : "border-zinc-800 focus:border-sky-500"
+          }`}
+        />
+        <div className="flex shrink-0 items-center gap-1.5">
+          <ImagePickButton
+            onUploaded={(saved) =>
+              setCommentAttachments((prev) => [...prev, ...saved])
+            }
+            onError={setAttachmentError}
+            disabled={submittingComment}
+          />
+          <button
+            type="submit"
+            disabled={
+              submittingComment ||
+              (!commentBody.trim() && commentAttachments.length === 0)
+            }
+            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-zinc-950 transition disabled:bg-zinc-800 disabled:text-zinc-500 ${
+              canLiveSteer && !commentRouting.isNoteSlash
+                ? "bg-amber-400 hover:bg-amber-300"
+                : "bg-sky-500 hover:bg-sky-400"
+            }`}
+            title={
+              canLiveSteer && activeRunId && !commentRouting.isNoteSlash
+                ? `⚡ 中途插话纠偏 ${activeRunAgentName ?? ""}`
+                : commentRouting.willTrigger && commentRouting.targetAgent
+                  ? `发送并唤醒 ${commentRouting.targetAgent.name}`
+                  : "仅发送评论"
+            }
+          >
+            {canLiveSteer && !commentRouting.isNoteSlash ? (
+              <Zap className="h-4 w-4" />
+            ) : (
+              <Send className="h-4 w-4" />
+            )}
+          </button>
+        </div>
+      </div>
+
+      {/* Live Trigger Preview & Session Resume Controls */}
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
+        {canLiveSteer && activeRunId && !commentRouting.isNoteSlash ? (
+          <span className="inline-flex items-center gap-1.5 rounded-md bg-amber-500/12 px-2 py-0.5 font-medium text-amber-300 ring-1 ring-amber-500/35">
+            <Zap className="h-3 w-3" />
+            {activeRunTransport === "codex_app_server"
+              ? `原生中途插话 (Codex turn/steer) → 直接注入 ${activeRunAgentName ?? ""}`
+              : `实时中途插话 (ACP Steer) → 纠偏 ${activeRunAgentName ?? ""}`}
+          </span>
+        ) : commentRouting.isNoteSlash ? (
+          <span className="inline-flex items-center gap-1 rounded-md bg-zinc-900 px-2 py-0.5 text-zinc-400 ring-1 ring-zinc-800">
+            仅记录评论（/note 不唤醒 Agent）
+          </span>
+        ) : commentRouting.targetAgent ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setTriggerAgentEnabled((v) => !v)}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 font-medium ring-1 transition ${
+                triggerAgentEnabled
+                  ? "bg-sky-500/12 text-sky-200 ring-sky-500/35 hover:bg-sky-500/20"
+                  : "bg-zinc-900 text-zinc-400 ring-zinc-800 hover:text-zinc-200"
+              }`}
+            >
+              <span
+                className={`flex h-3 w-3 items-center justify-center rounded-xs border ${
+                  triggerAgentEnabled
+                    ? "border-sky-400 bg-sky-400 text-zinc-950"
+                    : "border-zinc-600 bg-transparent"
+                }`}
+              >
+                {triggerAgentEnabled && (
+                  <Check className="h-2.5 w-2.5 stroke-[3]" />
+                )}
+              </span>
+              <span>
+                {triggerAgentEnabled ? "发送后唤醒" : "仅发送评论（不唤醒"}
+              </span>
+              <AgentAvatar agent={commentRouting.targetAgent} size="xs" />
+              <span className="text-zinc-100">
+                {commentRouting.targetAgent.name}
+              </span>
+              <span className="text-[9.5px] text-zinc-400">
+                {commentRouting.reason === "mention" ? "@提及" : "当前负责人"}
+                {!triggerAgentEnabled ? "）" : ""}
+              </span>
+            </button>
+
+            {triggerAgentEnabled && commentRouting.savedSession && (
+              <button
+                type="button"
+                disabled={commentRouting.isFreshSlash}
+                onClick={() => setPreferFreshSession((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium ring-1 transition ${
+                  commentRouting.willFresh
+                    ? "bg-amber-500/12 text-amber-200 ring-amber-500/35 hover:bg-amber-500/20"
+                    : "bg-emerald-500/12 text-emerald-200 ring-emerald-500/35 hover:bg-emerald-500/20"
+                }`}
+              >
+                {commentRouting.willFresh ? (
+                  <>
+                    <Sparkles className="h-3 w-3" />
+                    <span>新开会话</span>
+                  </>
+                ) : (
+                  <>
+                    <History className="h-3 w-3" />
+                    <span>
+                      续接会话 (第 {commentRouting.savedSession.turns} 轮)
+                    </span>
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+        ) : (
+          <span className="text-zinc-500">
+            当前未指派 Agent，可输入 @AgentName 随时唤醒执行
+          </span>
+        )}
+
+        {commentRouting.willTrigger && (
+          <span className="text-[10px] text-zinc-500">
+            保持 {STATUS_META[issueStatus].label} 状态
+          </span>
+        )}
+      </div>
+    </form>
+  );
+});
+
 interface IssuePeekProps {
   issue: Issue;
   agents: AgentProfile[];
@@ -152,7 +542,7 @@ interface IssuePeekProps {
   onResumeWaitingRunNow: (runId: string) => Promise<void>;
 }
 
-export function IssuePeek({
+export const IssuePeek = memo(function IssuePeek({
   issue,
   agents,
   runtimes,
@@ -170,14 +560,8 @@ export function IssuePeek({
 }: IssuePeekProps) {
   const [titleDraft, setTitleDraft] = useState(issue.title);
   const [descDraft, setDescDraft] = useState(issue.description);
-  const [commentBody, setCommentBody] = useState("");
-  const [commentAttachments, setCommentAttachments] = useState<ImageAttachment[]>([]);
-  const [attachmentError, setAttachmentError] = useState<string | null>(null);
-  const [draggingCommentImg, setDraggingCommentImg] = useState(false);
+  const [descAttachmentError, setDescAttachmentError] = useState<string | null>(null);
   const [draggingDescImg, setDraggingDescImg] = useState(false);
-  const [triggerAgentEnabled, setTriggerAgentEnabled] = useState(true);
-  const [preferFreshSession, setPreferFreshSession] = useState(false);
-  const [submittingComment, setSubmittingComment] = useState(false);
 
   const [activeTab, setActiveTab] = useState<DetailTab>("thread");
   const [selectedLogRunId, setSelectedLogRunId] = useState<string | null>(null);
@@ -191,7 +575,6 @@ export function IssuePeek({
 
   const [diffInfo, setDiffInfo] = useState<WorkspaceDiffInfo | null>(null);
   const [loadingDiff, setLoadingDiff] = useState(false);
-  const [nowTick, setNowTick] = useState(() => Date.now());
 
   const issueRuns = useMemo(
     () => runs.filter((r) => r.issueId === issue.id),
@@ -289,10 +672,7 @@ export function IssuePeek({
 
   // On switching issues: auto-expand details only for fresh issues with no runs/comments yet
   useEffect(() => {
-    setCommentAttachments([]);
-    setAttachmentError(null);
-    setTriggerAgentEnabled(true);
-    setPreferFreshSession(false);
+    setDescAttachmentError(null);
     setActiveTab("thread");
     setSelectedLogRunId(null);
     setSelectedDiffFile(null);
@@ -309,12 +689,6 @@ export function IssuePeek({
       setSelectedLogRunId(activeRun.runId);
     }
   }, [activeRun?.runId]);
-
-  useEffect(() => {
-    if (!activeRun) return;
-    const t = window.setInterval(() => setNowTick(Date.now()), 500);
-    return () => window.clearInterval(t);
-  }, [activeRun]);
 
   const refreshDiff = useCallback(async () => {
     setLoadingDiff(true);
@@ -346,69 +720,18 @@ export function IssuePeek({
     [agents],
   );
 
-  const assignedAgent =
-    issue.assigneeType === "agent" && issue.assigneeId
-      ? agentMap.get(issue.assigneeId) ?? null
-      : null;
+  const assignedAgent = useMemo(
+    () =>
+      issue.assigneeType === "agent" && issue.assigneeId
+        ? agentMap.get(issue.assigneeId) ?? null
+        : null,
+    [issue.assigneeType, issue.assigneeId, agentMap],
+  );
 
-  const findSavedSession = (
-    agent: AgentProfile | null,
-  ): AgentSessionRecord | null => {
-    if (!agent || !providerSupportsSessionResume(agent.provider)) return null;
-    const hostKey = agentHostKey(agent);
-    return (
-      sessions.find(
-        (s) =>
-          s.issueId === issue.id &&
-          s.agentId === agent.id &&
-          s.provider === agent.provider &&
-          s.hostKey === hostKey,
-      ) ?? null
-    );
-  };
-
-  const assignedAgentSession = findSavedSession(assignedAgent);
-
-  const commentRouting = useMemo(() => {
-    const trimmed = commentBody.trim();
-    const lower = trimmed.toLowerCase();
-    const isNoteSlash =
-      lower === "/note" ||
-      lower.startsWith("/note ") ||
-      lower.startsWith("/note\n");
-    const isFreshSlash =
-      lower === "/fresh" ||
-      lower.startsWith("/fresh ") ||
-      lower.startsWith("/fresh\n");
-    const mentioned = findMentionedAgentInText(trimmed, agents);
-    const targetAgent = mentioned ?? assignedAgent;
-    const reason: "mention" | "assignee" | null = mentioned
-      ? "mention"
-      : assignedAgent
-        ? "assignee"
-        : null;
-    const savedSession = findSavedSession(targetAgent);
-    const willTrigger =
-      Boolean(targetAgent) && !isNoteSlash && triggerAgentEnabled;
-    const willFresh = isFreshSlash || preferFreshSession;
-    return {
-      isNoteSlash,
-      isFreshSlash,
-      targetAgent,
-      reason,
-      savedSession,
-      willTrigger,
-      willFresh,
-    };
-  }, [
-    commentBody,
-    agents,
-    assignedAgent,
-    sessions,
-    issue.id,
-    triggerAgentEnabled,
-    preferFreshSession,
-  ]);
+  const assignedAgentSession = useMemo(
+    () => findSavedSessionForAgent(issue.id, assignedAgent, sessions),
+    [issue.id, assignedAgent, sessions],
+  );
 
   const isAgentAvailable = (agent: AgentProfile) =>
     Boolean(agent.ssh?.enabled && agent.ssh.host.trim()) ||
@@ -473,22 +796,9 @@ export function IssuePeek({
       activeRun.phase !== "supervisor",
   );
 
-  const handleUploadCommentFiles = async (files: File[]) => {
-    if (files.length === 0) return;
-    setAttachmentError(null);
-    try {
-      const saved = await uploadImageFiles(files);
-      if (saved.length > 0) {
-        setCommentAttachments((prev) => [...prev, ...saved]);
-      }
-    } catch (err) {
-      setAttachmentError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
   const handleUploadIssueFiles = async (files: File[]) => {
     if (files.length === 0) return;
-    setAttachmentError(null);
+    setDescAttachmentError(null);
     try {
       const saved = await uploadImageFiles(files);
       if (saved.length > 0) {
@@ -496,7 +806,7 @@ export function IssuePeek({
         await onUpdate({ id: issue.id, attachments: next });
       }
     } catch (err) {
-      setAttachmentError(err instanceof Error ? err.message : String(err));
+      setDescAttachmentError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -505,58 +815,32 @@ export function IssuePeek({
     void onUpdate({ id: issue.id, attachments: next });
   };
 
-  const handlePostComment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = commentBody.trim();
-    if (!trimmed && commentAttachments.length === 0) return;
-    setSubmittingComment(true);
-    setAttachmentError(null);
-    try {
-      if (canLiveSteer && activeRun && !commentRouting.isNoteSlash) {
-        await adeApi.steerAgentRun(activeRun.runId, trimmed, commentAttachments);
-        await onAddComment({
-          issueId: issue.id,
-          body: trimmed
-            ? `⚡ **[中途插话]** ${trimmed}`
-            : `⚡ **[中途插话]**（附带 ${commentAttachments.length} 张图片）`,
-          attachments: commentAttachments,
-          triggerAgent: false,
-        });
-        setCommentBody("");
-        setCommentAttachments([]);
-        setActiveTab("thread");
-        return;
+  const handleRetryRun = useCallback(
+    (agentId: string, fresh: boolean) => {
+      void onDispatchAgent(issue.id, agentId, null, fresh);
+    },
+    [onDispatchAgent, issue.id],
+  );
+
+  const handleOpenFileDiff = useCallback(
+    (filePath: string) => {
+      setSelectedDiffFile(filePath);
+      setActiveTab("diff");
+      if (!diffInfo) {
+        void refreshDiff();
       }
+    },
+    [diffInfo, refreshDiff],
+  );
 
-      await onAddComment({
-        issueId: issue.id,
-        body: trimmed,
-        attachments: commentAttachments,
-        triggerAgent: commentRouting.willTrigger,
-        targetAgentId: commentRouting.targetAgent?.id ?? null,
-        freshSession: commentRouting.willFresh,
-      });
-      setCommentBody("");
-      setCommentAttachments([]);
-      setPreferFreshSession(false);
-      setActiveTab("thread");
-    } finally {
-      setSubmittingComment(false);
-    }
-  };
-
-  const handleOpenFileDiff = (filePath: string) => {
-    setSelectedDiffFile(filePath);
-    setActiveTab("diff");
-    if (!diffInfo) {
-      void refreshDiff();
-    }
-  };
-
-  const handleInspectRunLogs = (runId: string) => {
+  const handleInspectRunLogs = useCallback((runId: string) => {
     setSelectedLogRunId(runId);
     setActiveTab("logs");
-  };
+  }, []);
+
+  const handleSwitchToThread = useCallback(() => {
+    setActiveTab("thread");
+  }, []);
 
   const assigneeSelectValue =
     issue.assigneeType === "agent" && issue.assigneeId
@@ -944,9 +1228,14 @@ export function IssuePeek({
               const next = [...(issue.attachments ?? []), ...saved];
               void onUpdate({ id: issue.id, attachments: next });
             }}
-            onError={setAttachmentError}
+            onError={setDescAttachmentError}
           />
         </div>
+        {descAttachmentError && (
+          <p className="px-1 text-[11px] text-rose-400">
+            {descAttachmentError}
+          </p>
+        )}
         <textarea
           rows={stacked ? 6 : 3}
           value={descDraft}
@@ -1069,9 +1358,12 @@ export function IssuePeek({
                   Cloud
                 </span>
               )}
-              <span className="font-mono text-[10px] text-sky-400">
-                {formatDurationMs(activeRun.startedAtMs, nowTick)}
-              </span>
+              <LiveElapsed
+                startedAtMs={activeRun.startedAtMs}
+                endedAtMs={activeRun.endedAtMs}
+                active
+                className="font-mono text-[10px] text-sky-400"
+              />
             </span>
           )}
         </div>
@@ -1355,11 +1647,8 @@ export function IssuePeek({
               issue={issue}
               issueRuns={issueRuns}
               agentMap={agentMap}
-              nowTick={nowTick}
               hasActiveRun={Boolean(activeRun)}
-              onRetryRun={(agentId, fresh) =>
-                void onDispatchAgent(issue.id, agentId, null, fresh)
-              }
+              onRetryRun={handleRetryRun}
               onResumeWaitingRunNow={onResumeWaitingRunNow}
               onCancelRun={onCancelRun}
               onOpenFileDiff={handleOpenFileDiff}
@@ -1379,226 +1668,23 @@ export function IssuePeek({
               runs={issueRuns}
               selectedRunId={selectedLogRunId}
               onSelectRunId={setSelectedLogRunId}
-              nowTick={nowTick}
             />
           )}
 
-          {/* Always-Ready Sticky Bottom Composer (Works in Drawer, Wide Split, AND Fullscreen Focus Mode!) */}
-          <form
-            onSubmit={handlePostComment}
-            className="border-t border-zinc-800/80 bg-zinc-950 p-3"
-          >
-            {agents.length > 0 && (
-              <div className="mb-1.5 flex flex-wrap items-center gap-1">
-                <span className="text-[10px] text-zinc-500">@ 切换 Agent:</span>
-                {agents.map((a) => (
-                  <button
-                    key={a.id}
-                    type="button"
-                    onClick={() =>
-                      setCommentBody((prev) =>
-                        prev ? `${prev} @${a.name} ` : `@${a.name} `,
-                      )
-                    }
-                    className="rounded-md bg-zinc-900 px-1.5 py-0.5 text-[10px] font-medium text-zinc-400 ring-1 ring-zinc-800 transition hover:bg-sky-500/15 hover:text-sky-300 hover:ring-sky-500/35"
-                  >
-                    @{a.name}
-                  </button>
-                ))}
-              </div>
-            )}
-
-            {commentAttachments.length > 0 && (
-              <div className="mb-2">
-                <AttachmentThumbnails
-                  attachments={commentAttachments}
-                  onRemove={(id) =>
-                    setCommentAttachments((prev) => prev.filter((a) => a.id !== id))
-                  }
-                  compact
-                />
-              </div>
-            )}
-
-            {attachmentError && (
-              <p className="mb-1.5 text-[11px] text-rose-400">
-                {attachmentError}
-              </p>
-            )}
-
-            <div
-              className={`flex items-end gap-2 rounded-xl transition ${
-                draggingCommentImg ? "ring-2 ring-sky-500/60" : ""
-              }`}
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDraggingCommentImg(true);
-              }}
-              onDragLeave={() => setDraggingCommentImg(false)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDraggingCommentImg(false);
-                void handleUploadCommentFiles(extractDroppedImages(e));
-              }}
-            >
-              <textarea
-                rows={2}
-                value={commentBody}
-                onChange={(e) => setCommentBody(e.target.value)}
-                onPaste={(e) => {
-                  const imgs = extractClipboardImages(e);
-                  if (imgs.length > 0) {
-                    e.preventDefault();
-                    void handleUploadCommentFiles(imgs);
-                  }
-                }}
-                onKeyDown={(e) => {
-                  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-                    e.preventDefault();
-                    void handlePostComment(e);
-                  }
-                }}
-                placeholder={
-                  canLiveSteer && activeRun
-                    ? activeRun.transport === "codex_app_server"
-                      ? `⚡ Codex App Server 运行中：输入指令或 Ctrl+V 贴图即可原生 turn/steer 纠偏 ${activeRun.agentName}（Ctrl+Enter 发送）...`
-                      : `⚡ ACP 运行中：输入指令或 Ctrl+V 贴图即可中途插话纠偏 ${activeRun.agentName}（Ctrl+Enter 发送）...`
-                    : assignedAgent
-                      ? `输入修改意见、追问或 Ctrl+V 贴图，发送后自动唤醒 ${assignedAgent.name}（/note 仅评论，/fresh 新会话，Ctrl+Enter 发送）...`
-                      : "发表评论、Ctrl+V 贴图，或输入 @AgentName 唤醒对应 Agent 执行（Ctrl+Enter 发送）..."
-                }
-                className={`flex-1 resize-none rounded-xl border bg-zinc-900 px-3 py-2 text-xs text-zinc-200 placeholder-zinc-500 outline-none ${
-                  canLiveSteer && !commentRouting.isNoteSlash
-                    ? "border-amber-500/45 focus:border-amber-400"
-                    : "border-zinc-800 focus:border-sky-500"
-                }`}
-              />
-              <div className="flex shrink-0 items-center gap-1.5">
-                <ImagePickButton
-                  onUploaded={(saved) =>
-                    setCommentAttachments((prev) => [...prev, ...saved])
-                  }
-                  onError={setAttachmentError}
-                  disabled={submittingComment}
-                />
-                <button
-                  type="submit"
-                  disabled={
-                    submittingComment ||
-                    (!commentBody.trim() && commentAttachments.length === 0)
-                  }
-                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-zinc-950 transition disabled:bg-zinc-800 disabled:text-zinc-500 ${
-                    canLiveSteer && !commentRouting.isNoteSlash
-                      ? "bg-amber-400 hover:bg-amber-300"
-                      : "bg-sky-500 hover:bg-sky-400"
-                  }`}
-                  title={
-                    canLiveSteer && activeRun && !commentRouting.isNoteSlash
-                      ? `⚡ 中途插话纠偏 ${activeRun.agentName}`
-                      : commentRouting.willTrigger && commentRouting.targetAgent
-                        ? `发送并唤醒 ${commentRouting.targetAgent.name}`
-                        : "仅发送评论"
-                  }
-                >
-                  {canLiveSteer && !commentRouting.isNoteSlash ? (
-                    <Zap className="h-4 w-4" />
-                  ) : (
-                    <Send className="h-4 w-4" />
-                  )}
-                </button>
-              </div>
-            </div>
-
-            {/* Live Trigger Preview & Session Resume Controls */}
-            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[10.5px]">
-              {canLiveSteer && activeRun && !commentRouting.isNoteSlash ? (
-                <span className="inline-flex items-center gap-1.5 rounded-md bg-amber-500/12 px-2 py-0.5 font-medium text-amber-300 ring-1 ring-amber-500/35">
-                  <Zap className="h-3 w-3" />
-                  {activeRun.transport === "codex_app_server"
-                    ? `原生中途插话 (Codex turn/steer) → 直接注入 ${activeRun.agentName}`
-                    : `实时中途插话 (ACP Steer) → 纠偏 ${activeRun.agentName}`}
-                </span>
-              ) : commentRouting.isNoteSlash ? (
-                <span className="inline-flex items-center gap-1 rounded-md bg-zinc-900 px-2 py-0.5 text-zinc-400 ring-1 ring-zinc-800">
-                  仅记录评论（/note 不唤醒 Agent）
-                </span>
-              ) : commentRouting.targetAgent ? (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setTriggerAgentEnabled((v) => !v)}
-                    className={`inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 font-medium ring-1 transition ${
-                      triggerAgentEnabled
-                        ? "bg-sky-500/12 text-sky-200 ring-sky-500/35 hover:bg-sky-500/20"
-                        : "bg-zinc-900 text-zinc-400 ring-zinc-800 hover:text-zinc-200"
-                    }`}
-                  >
-                    <span
-                      className={`flex h-3 w-3 items-center justify-center rounded-xs border ${
-                        triggerAgentEnabled
-                          ? "border-sky-400 bg-sky-400 text-zinc-950"
-                          : "border-zinc-600 bg-transparent"
-                      }`}
-                    >
-                      {triggerAgentEnabled && (
-                        <Check className="h-2.5 w-2.5 stroke-[3]" />
-                      )}
-                    </span>
-                    <span>
-                      {triggerAgentEnabled ? "发送后唤醒" : "仅发送评论（不唤醒"}
-                    </span>
-                    <AgentAvatar agent={commentRouting.targetAgent} size="xs" />
-                    <span className="text-zinc-100">
-                      {commentRouting.targetAgent.name}
-                    </span>
-                    <span className="text-[9.5px] text-zinc-400">
-                      {commentRouting.reason === "mention"
-                        ? "@提及"
-                        : "当前负责人"}
-                      {!triggerAgentEnabled ? "）" : ""}
-                    </span>
-                  </button>
-
-                  {triggerAgentEnabled && commentRouting.savedSession && (
-                    <button
-                      type="button"
-                      disabled={commentRouting.isFreshSlash}
-                      onClick={() => setPreferFreshSession((v) => !v)}
-                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-medium ring-1 transition ${
-                        commentRouting.willFresh
-                          ? "bg-amber-500/12 text-amber-200 ring-amber-500/35 hover:bg-amber-500/20"
-                          : "bg-emerald-500/12 text-emerald-200 ring-emerald-500/35 hover:bg-emerald-500/20"
-                      }`}
-                    >
-                      {commentRouting.willFresh ? (
-                        <>
-                          <Sparkles className="h-3 w-3" />
-                          <span>新开会话</span>
-                        </>
-                      ) : (
-                        <>
-                          <History className="h-3 w-3" />
-                          <span>
-                            续接会话 (第 {commentRouting.savedSession.turns} 轮)
-                          </span>
-                        </>
-                      )}
-                    </button>
-                  )}
-                </div>
-              ) : (
-                <span className="text-zinc-500">
-                  当前未指派 Agent，可输入 @AgentName 随时唤醒执行
-                </span>
-              )}
-
-              {commentRouting.willTrigger && (
-                <span className="text-[10px] text-zinc-500">
-                  保持 {STATUS_META[issue.status].label} 状态
-                </span>
-              )}
-            </div>
-          </form>
+          {/* Always-Ready Sticky Bottom Composer (Isolated memo component so typing never re-renders IssueThread!) */}
+          <IssueComposer
+            issueId={issue.id}
+            issueStatus={issue.status}
+            agents={agents}
+            assignedAgent={assignedAgent}
+            sessions={sessions}
+            activeRunId={activeRun?.runId ?? null}
+            activeRunAgentName={activeRun?.agentName ?? null}
+            activeRunTransport={activeRun?.transport}
+            canLiveSteer={canLiveSteer}
+            onAddComment={onAddComment}
+            onSwitchToThread={handleSwitchToThread}
+          />
         </div>
 
         {/* Right Fixed Inspector Column (Wide Drawer >=920px OR Fullscreen Focus Mode) */}
@@ -1623,4 +1709,4 @@ export function IssuePeek({
   }
 
   return shellContent;
-}
+});
